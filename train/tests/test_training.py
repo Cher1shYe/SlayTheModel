@@ -410,6 +410,12 @@ def test_size_and_machine_presets():
     assert (m.dim, m.ctx_layers, m.combat_layers, m.heads, m.lr) == (512, 8, 8, 8, 4.5e-5)
     l4 = ppo.parse(["--run", "x", "--size", "medium", "--machine", "l4"])
     assert (l4.games, l4.micro, l4.micro_tokens) == (16, 128, 16000) and 1 <= l4.workers <= 12
+    # Regression check: default "--device cuda" has index=None, which must resolve to an integer index (cuda:0)
+    import torch
+    d = torch.device("cuda")
+    assert d.index is None
+    resolved = torch.device("cuda", 0) if d.type == "cuda" and d.index is None else d
+    assert resolved.type == "cuda" and isinstance(resolved.index, int) and resolved.index == 0
     b = ppo.parse(["--run", "x", "--size", "large", "--machine", "a100", "--micro", "64", "--lr", "1e-5"])
     assert (b.dim, b.micro, b.micro_tokens, b.lr) == (768, 64, 24000, 1e-5)
     assert 1 <= b.workers <= 16

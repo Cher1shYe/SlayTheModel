@@ -379,6 +379,9 @@ class Trainer:
     def __init__(self, args):
         self.args = args
         self.dev = torch.device(args.device)
+        if self.dev.type == "cuda" and self.dev.index is None:
+            # 默认 "--device cuda" 没有索引（index=None），PyTorch 的 set_per_process_memory_fraction 必须接收具体整数索引（如 cuda:0）
+            self.dev = torch.device("cuda", torch.cuda.current_device())
         self.amp = self.dev.type == "cuda"
         if self.dev.type == "cuda":
             # 开启 TensorFloat-32：让所有保留为 FP32 的小层也能跑在 GPU Tensor Core 上，提速数倍且不丢动态范围
@@ -389,8 +392,8 @@ class Trainer:
                 # 限制单进程最多使用物理显存的 92%：触顶时逼迫 PyTorch 立刻回收自身缓存碎片，
                 # 绝不让 Windows/WSL2 偷偷借用慢速系统内存导致训练慢几倍。
                 try:
-                    torch.cuda.set_per_process_memory_fraction(args.max_vram_frac, self.dev)
-                except RuntimeError:
+                    torch.cuda.set_per_process_memory_fraction(float(args.max_vram_frac), int(self.dev.index))
+                except (RuntimeError, ValueError):
                     pass
         if not args.bench:
             args.run.mkdir(parents=True, exist_ok=True)

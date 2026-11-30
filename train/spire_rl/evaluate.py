@@ -104,6 +104,8 @@ def main(argv=None):
     a.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = a.parse_args(argv)
     device = torch.device(args.device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     net = N.load(args.checkpoint, device)
     seeds = list(range(args.first_seed, args.first_seed + args.games))
     results = play(net, device, seeds, args.workers, args.parallel, args.ascension,
