@@ -49,7 +49,7 @@ static std::string native_finished_event_page(const RunContext &rc, const std::s
         {"TRASH_HEAP", {"DIVE_IN", "GRAB"}},
         {"WATERLOGGED_SCRIPTORIUM", {"BLOODY_INK", "TENTACLE_QUILL", "PRICKLY_SPONGE"}},
         {"WHISPERING_HOLLOW", {"GOLD", "HUG"}},
-        {"WOOD_CARVINGS", {"SNAKE", "BIRD", "TORUS"}},
+        {"WOOD_CARVINGS", {"BIRD", "SNAKE", "TORUS"}},
         {"ZEN_WEAVER", {"BREATHING_TECHNIQUES", "EMOTIONAL_AWARENESS", "ARACHNID_ACUPUNCTURE"}},
     };
     for (const auto &entry : exact) if (event == entry.event && option >= 0 && option < 4 && entry.pages[option])

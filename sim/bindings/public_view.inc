@@ -134,6 +134,194 @@ static py::dict public_card_view(const Card &c, const char *pile, int position,
     return out;
 }
 
+static py::dict public_event_options(const RunContext &rc) {
+    // 导出当前事件/先古选项在原生界面上明确显示的动态物品与动态数值（NoSL：只导出生成选项时已公开揭晓的内容，
+    // 点击后才掷随机数的结果绝不导出）。固定不变的事件选项物品与数值由共享 Python 层统一补齐。
+    py::dict opts;
+    if (rc.screen != RunScreen::EVENT || rc.eventCardSelection || rc.cardGrid.kind ||
+        rc.crystalSphere.active || rc.eventPage == 127) {
+        return opts;
+    }
+    const auto *info = event_info(rc.eventId);
+    if (!info) return opts;
+    const std::string event = info->name;
+    const auto relic_str = [](int id) {
+        return std::string("RELIC.") + relic_def(static_cast<RelicId>(id)).key;
+    };
+    const auto potion_str = [](int id) {
+        return std::string("POTION.") + public_native_slug(potion_def(static_cast<PotionId>(id)).key);
+    };
+    const auto occupied_slot = [&](int ordinal) -> int {
+        for (int slot = 0, seen = 0; slot < rc.potionSlots; ++slot) {
+            if (rc.potions[slot] && seen++ == ordinal) return slot;
+        }
+        return -1;
+    };
+    const auto has_ancient_relic = [&](RelicId want) -> bool {
+        for (int i = 0; i < 3; ++i) {
+            if (rc.eventRelics[i] == static_cast<int>(want)) return true;
+        }
+        return false;
+    };
+    const auto pool_str = [](CardPool pool) -> const char * {
+        switch (pool) {
+            case CardPool::IRONCLAD: return "IRONCLAD";
+            case CardPool::SILENT: return "SILENT";
+            case CardPool::DEFECT: return "DEFECT";
+            case CardPool::NECROBINDER: return "NECROBINDER";
+            case CardPool::REGENT: return "REGENT";
+            default: return "IRONCLAD";
+        }
+    };
+
+    // 1. 先古遗物中的动态附加信息（Dusty Tome 刷出的升级远古牌、Sea Glass 刷出的职业池、Archaic Tooth 变形预览）
+    if (event == "DARV" && has_ancient_relic(RelicId::DUSTY_TOME) && rc.preparedDustyTomeCard != CardId::INVALID) {
+        py::dict d;
+        Card tome = make_card(rc.preparedDustyTomeCard, true, 0);
+        d["card"] = public_card_view(tome, "offer", -1);
+        opts["RELIC.DUSTY_TOME"] = d;
+    } else if (event == "OROBAS") {
+        if (has_ancient_relic(RelicId::SEA_GLASS)) {
+            py::dict d;
+            d["characterPool"] = pool_str(rc.preparedSeaGlassPool);
+            opts["RELIC.SEA_GLASS"] = d;
+        }
+        if (has_ancient_relic(RelicId::TOUCH_OF_OROBAS)) {
+            py::dict d;
+            d["relic"] = "RELIC.BLACK_BLOOD";
+            opts["RELIC.TOUCH_OF_OROBAS"] = d;
+        }
+        if (has_ancient_relic(RelicId::ARCHAIC_TOOTH)) {
+            for (int i = 0; i < rc.deckCount; ++i) {
+                if (rc.deck[i].id != CardId::BASH) continue;
+                Card brk = make_card(CardId::BREAK, rc.deck[i].upgraded, 0);
+                brk.enchantment = rc.deck[i].enchantment;
+                brk.enchantmentAmount = rc.deck[i].enchantmentAmount;
+                brk.momentumExtraDamage = rc.deck[i].momentumExtraDamage;
+                brk.enchantmentDisabled = rc.deck[i].enchantmentDisabled;
+                py::dict d;
+                d["card"] = public_card_view(brk, "offer", -1);
+                opts["RELIC.ARCHAIC_TOOTH"] = d;
+                break;
+            }
+        }
+    }
+    // 2. 普通事件中的动态随机物品（进入事件时已确定并直接写在选项文字/悬浮提示里）
+    else if (event == "WELCOME_TO_WONGOS" && rc.eventPage == 0 && rc.eventData[0] > 0) {
+        py::dict d;
+        d["relic"] = relic_str(rc.eventData[0]);
+        d["goldDelta"] = -200;
+        opts["WELCOME_TO_WONGOS.pages.INITIAL.options.FEATURED_ITEM"] = d;
+    } else if (event == "SLIPPERY_BRIDGE") {
+        if (rc.eventData[1] >= 0 && rc.eventData[1] < rc.deckCount) {
+            py::dict d;
+            d["card"] = public_card_view(rc.deck[rc.eventData[1]], "offer", -1);
+            d["loseCard"] = true;
+            opts["SLIPPERY_BRIDGE.pages.INITIAL.options.OVERCOME"] = d;
+        }
+        const auto suffix = [](int n) { return n >= 7 ? std::string("LOOP") : std::to_string(n); };
+        const std::string hold_key = rc.eventPage == 0
+            ? "SLIPPERY_BRIDGE.pages.INITIAL.options.HOLD_ON_0"
+            : "SLIPPERY_BRIDGE.pages.HOLD_ON_" + suffix(rc.eventData[0] - 1) + ".options.HOLD_ON_" + suffix(rc.eventData[0]);
+        py::dict h;
+        h["hpDelta"] = -(3 + rc.eventData[0]);
+        opts[py::cast(hold_key)] = h;
+    } else if (event == "RELIC_TRADER" && rc.eventPage == 0 && rc.eventData[3] > 0) {
+        static const char *const names[3] = {"TOP", "MIDDLE", "BOTTOM"};
+        const int shown = std::min(3, rc.eventData[3]);
+        for (int i = 0; i < shown; ++i) {
+            if (rc.eventData[i] <= 0 || rc.eventRelics[i] <= 0) continue;
+            py::dict d;
+            d["relic"] = relic_str(rc.eventRelics[i]);
+            d["loseRelic"] = relic_str(rc.eventData[i]);
+            opts[py::cast(std::string("RELIC_TRADER.pages.INITIAL.options.") + names[i])] = d;
+        }
+    } else if (event == "RANWID_THE_ELDER" && rc.eventPage == 0) {
+        if (rc.eventData[0] >= 0) {
+            const int s = occupied_slot(rc.eventData[0]);
+            if (s >= 0 && rc.potions[s] > 0) {
+                py::dict d;
+                d["potion"] = potion_str(rc.potions[s]);
+                d["potionSlot"] = s;
+                d["losePotion"] = true;
+                opts["RANWID_THE_ELDER.pages.INITIAL.options.POTION"] = d;
+            }
+        }
+        if (rc.eventData[1] > 0) {
+            py::dict d;
+            d["loseRelic"] = relic_str(rc.eventData[1]);
+            opts["RANWID_THE_ELDER.pages.INITIAL.options.RELIC"] = d;
+        }
+    } else if (event == "STONE_OF_ALL_TIME" && rc.eventPage == 0 && rc.eventData[0] >= 0) {
+        const int s = occupied_slot(rc.eventData[0]);
+        if (s >= 0 && rc.potions[s] > 0) {
+            py::dict d;
+            d["potion"] = potion_str(rc.potions[s]);
+            d["potionSlot"] = s;
+            d["losePotion"] = true;
+            d["maxHpDelta"] = 10;
+            opts["STONE_OF_ALL_TIME.pages.INITIAL.options.LIFT"] = d;
+        }
+    }
+    // 3. 普通事件中随本局/当前页动态变化的金币与血量数值
+    else if (event == "ABYSSAL_BATHS") {
+        py::dict d;
+        d["hpDelta"] = -rc.eventData[0];
+        d["maxHpDelta"] = 2;
+        opts[rc.eventPage == 0 ? "ABYSSAL_BATHS.pages.INITIAL.options.IMMERSE"
+                               : "ABYSSAL_BATHS.pages.ALL.options.LINGER"] = d;
+    } else if (event == "CRYSTAL_SPHERE" && rc.eventPage == 0) {
+        py::dict d;
+        d["goldDelta"] = -rc.eventData[0];
+        opts["CRYSTAL_SPHERE.pages.INITIAL.options.UNCOVER_FUTURE"] = d;
+    } else if (event == "DENSE_VEGETATION" && rc.eventPage == 0) {
+        py::dict d;
+        d["goldDelta"] = rc.eventData[0];
+        d["hpDelta"] = -8;
+        opts["DENSE_VEGETATION.pages.INITIAL.options.TRUDGE_ON"] = d;
+    } else if (event == "JUNGLE_MAZE_ADVENTURE" && rc.eventPage == 0) {
+        py::dict solo, join;
+        solo["goldDelta"] = rc.eventData[0];
+        solo["hpDelta"] = -18;
+        join["goldDelta"] = rc.eventData[2];
+        opts["JUNGLE_MAZE_ADVENTURE.pages.INITIAL.options.SOLO_QUEST"] = solo;
+        opts["JUNGLE_MAZE_ADVENTURE.pages.INITIAL.options.JOIN_FORCES"] = join;
+    } else if (event == "LOST_WISP" && rc.eventPage == 0) {
+        py::dict d;
+        d["goldDelta"] = rc.eventData[0];
+        opts["LOST_WISP.pages.INITIAL.options.SEARCH"] = d;
+    } else if (event == "LUMINOUS_CHOIR" && rc.eventPage == 0) {
+        py::dict d;
+        d["goldDelta"] = -rc.eventData[0];
+        opts["LUMINOUS_CHOIR.pages.INITIAL.options.OFFER_TRIBUTE"] = d;
+    } else if (event == "SUNKEN_STATUE" && rc.eventPage == 0) {
+        py::dict d;
+        d["goldDelta"] = rc.eventData[0];
+        d["hpDelta"] = -7;
+        opts["SUNKEN_STATUE.pages.INITIAL.options.DIVE_INTO_WATER"] = d;
+    } else if (event == "SUNKEN_TREASURY" && rc.eventPage == 0) {
+        py::dict first, second;
+        first["goldDelta"] = rc.eventData[0];
+        second["goldDelta"] = rc.eventData[1];
+        opts["SUNKEN_TREASURY.pages.INITIAL.options.FIRST_CHEST"] = first;
+        opts["SUNKEN_TREASURY.pages.INITIAL.options.SECOND_CHEST"] = second;
+    } else if (event == "THIS_OR_THAT" && rc.eventPage == 0) {
+        py::dict d;
+        d["goldDelta"] = rc.eventData[0];
+        d["hpDelta"] = -6;
+        opts["THIS_OR_THAT.pages.INITIAL.options.PLAIN"] = d;
+    } else if (event == "WHISPERING_HOLLOW" && rc.eventPage == 0) {
+        py::dict d;
+        d["goldDelta"] = rc.eventData[0];
+        opts["WHISPERING_HOLLOW.pages.INITIAL.options.GOLD"] = d;
+    } else if (event == "TABLET_OF_TRUTH" && rc.eventPage == 1 && rc.eventData[0] == 4) {
+        py::dict d;
+        d["maxHpDelta"] = -(rc.maxHp - 1);
+        opts["TABLET_OF_TRUTH.pages.DECIPHER_4.options.DECIPHER"] = d;
+    }
+    return opts;
+}
+
 static py::dict public_model_state(const RunContext &rc) {
     const bool inCombat = rc.screen == RunScreen::COMBAT;
     const auto &bc = rc.battle;
@@ -347,6 +535,7 @@ static py::dict public_model_state(const RunContext &rc) {
             disabled=true;queued=bc.queuedPotionActions[q].type==ActionType::USE_POTION;}
         p["queued"]=queued;p["disabledUntilRemoved"]=disabled;potions.append(p);}
     out["potions"]=potions;
+    out["eventOptions"]=public_event_options(rc);
     return out;
 }
 
