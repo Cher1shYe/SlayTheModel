@@ -1,10 +1,8 @@
-"""Fixed-seed evaluation (docs/plan.md 5): no search, one network call per decision.
+"""固定种子评估入口（见 docs/plan.md 第 5 节与 docs/runbook.md 第 5 步）：不搜索，每个决策只调一次网络。
 
-    python -m spire_rl.evaluate --checkpoint runs/5090-1/ema.pt --games 1000
+    python -m spire_rl.evaluate --checkpoint runs/5090-medium/ema.pt --games 1000 --workers 6
 
-Default is max-probability play on 1,000 fixed seeds at A10; ``--sample`` samples from the policy
-instead. Uses the same driver guards as training. On CPU results do not depend on the worker
-count; with BF16 on a GPU, different batch padding could in principle flip an exact near-tie.
+默认在 A10 的 1,000 个固定种子上取最大概率动作（``--sample`` 改为按概率采样），使用与训练完全一致的 Driver 防循环/防卡死规则。
 """
 from __future__ import annotations
 
@@ -12,17 +10,23 @@ import argparse
 import json
 import math
 import os
+import sys
 from collections import Counter
 from pathlib import Path
+
+if sys.platform == "linux":
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import torch
 
 from . import net as N
+from .ppo import PAD_ALIGN, _cpus, encounter_name, entity_lengths, microbatches
 from .rollout import Pool, unpack
 
 
 def wilson(wins: int, n: int, z: float = 1.959964) -> tuple[float, float]:
+    """计算胜率的 95% Wilson 置信区间。"""
     if n == 0:
         return 0.0, 0.0
     p = wins / n
@@ -36,7 +40,9 @@ def summarize(results: list[dict]) -> dict:
     n = len(results)
     wins = sum(bool(r["won"]) for r in results)
     low, high = wilson(wins, n)
-    deaths = Counter(str(r["encounter"]) for r in results if not r["won"] and r["encounter"] is not None)
+    # 排除问号事件里的非战斗死亡（它们保留的是上一场已获胜战斗的 encounter ID）
+    in_fight = [r for r in results if not r["won"] and r.get("death_room") != "noncombat" and r["encounter"] is not None]
+    deaths = Counter(encounter_name(r["encounter"]) for r in in_fight)
     return {"games": n, "wins": wins, "win_rate": wins / max(1, n), "win_rate_95ci": [low, high],
             "floor_mean": float(np.mean([r["floor"] for r in results])) if n else 0.0,
             "reached_act2": sum(r["act"] >= 1 for r in results), "reached_act3": sum(r["act"] >= 2 for r in results),
@@ -46,8 +52,13 @@ def summarize(results: list[dict]) -> dict:
 
 
 @torch.no_grad()
-def play(net, device, seeds, workers, games, ascension, sample=False, infer_batch=512):
+def play(net, device, seeds, workers, games, ascension, sample=False, infer_batch=512, infer_tokens=48000):
     amp = device.type == "cuda"
+    if amp:
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    pad_to = PAD_ALIGN if amp else 1
     pool = Pool(workers, games, 0, ascension, fixed_seeds=seeds)
     results = []
     try:
@@ -58,14 +69,16 @@ def play(net, device, seeds, workers, games, ascension, sample=False, infer_batc
             if not live:
                 break
             actions = [0] * len(steps)
-            for k in range(0, len(live), infer_batch):
-                idx = live[k:k + infer_batch]
-                b = N.collate([unpack(steps[i].obs) for i in idx]).to(device)
+            live_obs = [steps[i].obs for i in live]
+            lengths = entity_lengths(live_obs) if len(live) > 1 else None
+            for sub in microbatches(np.arange(len(live)), infer_batch, lengths, infer_tokens if amp else 0):
+                idx = [live[int(j)] for j in sub]
+                b = N.collate([unpack(steps[i].obs) for i in idx], pad_to=pad_to, pin_memory=amp).to(device, non_blocking=amp)
                 allowed = torch.zeros_like(b.cmask)
                 for row, i in enumerate(idx):
                     allowed[row, :len(steps[i].allowed)] = torch.from_numpy(steps[i].allowed).to(device)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
-                    logits = net(b)["logp"].float()
+                    logits = net(b, need_aux=False)["logp"].float()
                 logits = logits.masked_fill(~allowed, float("-inf"))
                 chosen = torch.distributions.Categorical(logits=logits).sample() if sample else logits.argmax(-1)
                 for i, a in zip(idx, chosen.tolist()):
@@ -82,17 +95,19 @@ def main(argv=None):
     a.add_argument("--games", type=int, default=1000)
     a.add_argument("--first-seed", type=int, default=1_000_000)
     a.add_argument("--ascension", type=int, default=10)
-    a.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 2))
-    a.add_argument("--parallel", type=int, default=32, help="games at once per worker")
+    a.add_argument("--workers", type=int, default=min(16, max(1, _cpus() - 2)))
+    a.add_argument("--parallel", type=int, default=32, help="每个子进程同时推进的评估局数")
     a.add_argument("--infer-batch", type=int, default=512)
-    a.add_argument("--sample", action="store_true", help="sample from the policy instead of max probability")
-    a.add_argument("--out", type=Path, help="result JSON (default: next to the checkpoint)")
+    a.add_argument("--infer-tokens", type=int, default=48000)
+    a.add_argument("--sample", action="store_true", help="按策略概率采样（默认取最大概率动作）")
+    a.add_argument("--out", type=Path, help="输出 JSON 路径（默认保存在检查点同目录）")
     a.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = a.parse_args(argv)
     device = torch.device(args.device)
     net = N.load(args.checkpoint, device)
     seeds = list(range(args.first_seed, args.first_seed + args.games))
-    results = play(net, device, seeds, args.workers, args.parallel, args.ascension, args.sample, args.infer_batch)
+    results = play(net, device, seeds, args.workers, args.parallel, args.ascension,
+                   args.sample, args.infer_batch, args.infer_tokens)
     if sorted(r["seed"] for r in results) != seeds:
         raise SystemExit("evaluation did not finish every seed exactly once")
     mode = "sample" if args.sample else "max"

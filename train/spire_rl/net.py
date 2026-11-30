@@ -90,6 +90,11 @@ class UBatch:
         return UBatch(**{k: None if v is None else v.to(device, non_blocking=non_blocking)
                          for k, v in self.__dict__.items()})
 
+    def pin_memory(self) -> "UBatch":
+        """将 CPU 张量锁页（pinned memory），使后续 .to(cuda, non_blocking=True) 真正异步传输。"""
+        return UBatch(**{k: None if v is None else v.pin_memory()
+                         for k, v in self.__dict__.items()})
+
 
 _OFFS = {}
 
@@ -109,7 +114,17 @@ def _offsets(name="legacy") -> np.ndarray:
     return _OFFS[name]
 
 
-def collate(obs: list[uo.UObs]) -> UBatch:
+def _align_up(value: int, multiple: int) -> int:
+    return ((value + multiple - 1) // multiple) * multiple if multiple > 1 else value
+
+
+def collate(obs: list[uo.UObs], pad_to: int = 1, pin_memory: bool = False) -> UBatch:
+    """把多条单步观察拼成一个批次张量。
+    - ``pad_to`` > 1（GPU 训练/推理传 16）时，把局外长度 M 和战斗长度 K 向上取整到固定步长：
+      1) 避免每次小批形状都差 1～2 列导致 PyTorch CUDA 缓存池产生十多 GB 碎片并溢出到系统内存；
+      2) 满足 GPU Tensor Core 与高效注意力（Cutlass SDPA）的 8/16 对齐要求，避免退化回慢速 Math 注意力。
+      纯局外批次（k_raw == 1，只有 1 个 summary token）最多只对齐到 8，避免白算长序列。
+    - 动作候选数 ``c_max`` 保持本批真实最大值，不在有效候选外多填多余的 -inf 列。"""
     names = {getattr(o, "schema_id", "legacy") for o in obs}
     if len(names) != 1:
         raise ValueError("cannot mix observation schemas in one policy batch")
@@ -117,8 +132,10 @@ def collate(obs: list[uo.UObs]) -> UBatch:
     uo = _schema(name)
     offs = _offsets(name)
     b = len(obs)
-    m_max = max(1, max(o.n_ctx for o in obs))
-    k_max = 1 + max(len(o.kind) - o.n_ctx for o in obs)
+    m_raw = max(1, max(o.n_ctx for o in obs))
+    k_raw = 1 + max(len(o.kind) - o.n_ctx for o in obs)
+    m_max = _align_up(m_raw, pad_to)
+    k_max = (min(8, pad_to) if (pad_to > 1 and k_raw == 1) else _align_up(k_raw, pad_to))
     c_max = max(1, max(len(o.cand_type) for o in obs))
     kind = np.zeros((b, m_max), np.int64); ids = np.zeros((b, m_max), np.int64)
     num = np.zeros((b, m_max, uo.NUM), np.float32); mask = np.zeros((b, m_max), bool)
@@ -144,10 +161,11 @@ def collate(obs: list[uo.UObs]) -> UBatch:
     t = torch.from_numpy
     e_src = t(np.concatenate(src)) if src else torch.zeros(0, dtype=torch.long)
     e_dst = t(np.concatenate(dst)) if dst else torch.zeros(0, dtype=torch.long)
-    return UBatch(t(kind), t(ids), t(num), t(mask), e_src, e_dst, t(c_kind), t(c_ids), t(c_num), t(c_mask),
-                  t(np.stack([o.global_row for o in obs])), t(np.stack([o.player_row for o in obs])),
-                  torch.tensor([float(o.in_combat) for o in obs]), torch.tensor([o.act for o in obs]),
-                  t(ctype), t(ct1), t(ct2), t(cnum), t(cmask))
+    out = UBatch(t(kind), t(ids), t(num), t(mask), e_src, e_dst, t(c_kind), t(c_ids), t(c_num), t(c_mask),
+                 t(np.stack([o.global_row for o in obs])), t(np.stack([o.player_row for o in obs])),
+                 torch.tensor([float(o.in_combat) for o in obs]), torch.tensor([o.act for o in obs]),
+                 t(ctype), t(ct1), t(ct2), t(cnum), t(cmask))
+    return out.pin_memory() if pin_memory else out
 
 
 class UnifiedNet(nn.Module):
@@ -192,68 +210,89 @@ class UnifiedNet(nn.Module):
 
     @staticmethod
     def _fp32(module, x):
-        """Run a small input or output layer in FP32 inside BF16 autocast. BF16 keeps 8 significant
-        bits: at a value of -0.15 it rounds to steps of 0.001, close to the reward of one HP
-        (0.00125), and at a logit of 8 to steps of 0.06. Only the Transformer body stays BF16."""
+        """小规模输入投影与输出头强制用 FP32 计算：BF16 只有约 3 位十进制有效数字，
+        对微小价值差（如掉 1 滴血对应 0.00125 奖励）和大 logit 容易产生舍入台阶。"""
         with torch.autocast(x.device.type, enabled=False):
             return module(x.float())
 
-    def _embed(self, kind, ids, num):
+    @staticmethod
+    def _body_dtype(x: torch.Tensor) -> torch.dtype:
+        """当外层开启 BF16 autocast 时，让 Transformer 主干的残差流和上下文记忆也保持 BF16。
+        原先残差流是 FP32，每层相加（FP32 + BF16 -> FP32）会把主干拉回 FP32，白占约 30% 激活显存并反复转类型。"""
+        dev_type = x.device.type
+        if dev_type in ("cuda", "cpu") and torch.is_autocast_enabled(dev_type):
+            return torch.get_autocast_dtype(dev_type)
+        return x.dtype
+
+    def _embed(self, kind, ids, num, is_combat: bool = False):
+        """实体嵌入 = 实体大类嵌入 + 具体物品 ID 嵌入 + 数值特征线性投影。
+        局外实体只走 macro_proj，战斗实体只走 combat_proj（原先两边都算一遍再丢掉一半）。"""
         uo = self.observation_schema
-        combat_kind = (kind >= uo.MACRO_KINDS)[..., None]
-        numx = torch.where(combat_kind, self._fp32(self.combat_proj, num),
-                           self._fp32(self.macro_proj, num[..., :uo.MACRO_NUM]))
+        numx = (self._fp32(self.combat_proj, num) if is_combat
+                else self._fp32(self.macro_proj, num[..., :uo.MACRO_NUM]))
         return self.in_norm(self.kind_emb(kind) + self.id_emb(ids) + numx)
 
     def encode_context(self, b: UBatch) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run-context encoding [B, M, d] and its mask; constant within a combat."""
-        x = self._embed(b.kind, b.ids, b.num)
+        """编码局外上下文 [B, M, d]（牌组、遗物、地图节点及连边消息传递、Boss、商店/事件选项）。"""
+        x = self._embed(b.kind, b.ids, b.num, is_combat=False)
         if b.edge_src.numel():
             bsz, n, d = x.shape
             flat = x.reshape(bsz * n, d)
             ones = torch.ones(b.edge_src.shape[0], dtype=flat.dtype, device=flat.device)
             deg_dst = torch.zeros(bsz * n, dtype=flat.dtype, device=flat.device).index_add_(0, b.edge_dst, ones).clamp(min=1)[:, None]
             deg_src = torch.zeros(bsz * n, dtype=flat.dtype, device=flat.device).index_add_(0, b.edge_src, ones).clamp(min=1)[:, None]
-            # Autocast can make the linear outputs BF16 while embeddings stay FP32.
-            # index_add_ requires matching dtypes; accumulate in the embedding dtype.
+            # Autocast 下线性层输出 BF16 而嵌入是 FP32，index_add_ 要求同类型，统一按 flat.dtype 累加。
             parent_messages = self.down(flat)[b.edge_src].to(dtype=flat.dtype)
             child_messages = self.up(flat)[b.edge_dst].to(dtype=flat.dtype)
             from_parents = torch.zeros_like(flat).index_add_(0, b.edge_dst, parent_messages) / deg_dst
             from_children = torch.zeros_like(flat).index_add_(0, b.edge_src, child_messages) / deg_src
             x = (flat + from_parents + from_children).reshape(bsz, n, d)
-        x = self.ctx_encoder(x, src_key_padding_mask=~b.mask)
-        return self.ctx_norm(x).masked_fill(~b.mask[..., None], 0.0), b.mask
+        body_dt = self._body_dtype(x)
+        x = self.ctx_encoder(x.to(dtype=body_dt), src_key_padding_mask=~b.mask)
+        return self.ctx_norm(x).to(dtype=body_dt).masked_fill(~b.mask[..., None], 0.0), b.mask
 
-    def forward(self, b: UBatch, ctx: tuple[torch.Tensor, torch.Tensor] | None = None) -> dict:
-        """``ctx``: a cached ``encode_context`` result for these rows (same run context)."""
+    def forward(self, b: UBatch, ctx: tuple[torch.Tensor, torch.Tensor] | None = None,
+                need_aux: bool = True) -> dict:
+        """前向传播：局外编码 -> 战斗解码（自注意 + 交叉注意局外）-> 汇总成局面向量 s -> 候选动作打分与价值估计。
+        ``need_aux=False`` 时跳过 PPO 训练和评估完全不用的 q_head / aux_head 辅助头，节省算力。"""
         if ctx is not None and self.cfg.observation_schema != "legacy":
             raise ValueError("public context includes live visible relic/selection state; recompute it for each decision")
         cx, cmask_ctx = self.encode_context(b) if ctx is None else ctx
-        y = self._embed(b.c_kind, b.c_ids, b.c_num)
-        y = torch.cat([self.summary.expand(y.shape[0], -1, -1), y[:, 1:]], 1)
+        body_dt = cx.dtype
+        summary = self.summary.to(dtype=body_dt).expand(b.c_kind.shape[0], -1, -1)
+        if b.c_kind.shape[1] > 1:
+            y_rest = self._embed(b.c_kind[:, 1:], b.c_ids[:, 1:], b.c_num[:, 1:], is_combat=True).to(dtype=body_dt)
+            y = torch.cat([summary, y_rest], 1)
+        else:
+            y = summary
         y = self.combat_decoder(y, cx, tgt_key_padding_mask=~b.c_mask, memory_key_padding_mask=~cmask_ctx)
-        y = self.combat_norm(y).masked_fill(~b.c_mask[..., None], 0.0)
+        y = self.combat_norm(y).to(dtype=body_dt).masked_fill(~b.c_mask[..., None], 0.0)
         x = torch.cat([cx, y], 1)
         xmask = torch.cat([cmask_ctx, b.c_mask], 1)
-        pooled, _ = self.pool(self.pool_q.expand(x.shape[0], -1, -1), x, x, key_padding_mask=~xmask)
+        pooled, _ = self.pool(self.pool_q.to(dtype=body_dt).expand(x.shape[0], -1, -1), x, x,
+                              key_padding_mask=~xmask, need_weights=False)
         player = torch.cat([b.player_row, b.in_combat[:, None]], -1)
         s = self._fp32(self.state_mlp, torch.cat([pooled[:, 0].float(), self._fp32(self.global_proj, b.global_row),
                                                   self._fp32(self.player_proj, player)], -1))
 
         def gather(t):
             g = torch.gather(x, 1, t.clamp(min=0)[..., None].expand(-1, -1, x.shape[-1]))
-            return g * (t >= 0)[..., None]
-        cand = (self.type_emb(b.ctype) + self._fp32(self.cnum_proj, b.cnum) + gather(b.ct1).float() + gather(b.ct2).float()
+            return (g * (t >= 0)[..., None]).float()
+        cand = (self.type_emb(b.ctype) + self._fp32(self.cnum_proj, b.cnum) + gather(b.ct1) + gather(b.ct2)
                 + (b.ct1 >= 0)[..., None] * self.ref[0] + (b.ct2 >= 0)[..., None] * self.ref[1])
         sc = s[:, None].expand_as(cand)
         scores = self._fp32(self.cand_mlp, torch.cat((cand, sc, cand * sc), -1))[..., 0]
         logp = torch.log_softmax(scores.masked_fill(~b.cmask, float("-inf")), -1)
         value = self._fp32(self.value_head, s)[..., 0]
-        if self.cfg.value_hidden:       # added after the policy's inputs: cannot reach the policy
+        if self.cfg.value_hidden:       # 只进价值头，策略打分 logp 完全读不到隐藏信息（严守 NoSL）
             h = b.hidden if b.hidden is not None else torch.zeros(s.shape[0], self.hidden_cards, dtype=torch.long, device=s.device)
             e = self.hidden_emb(h).flatten(1).to(dtype=s.dtype)
             value = value + self._fp32(self.hidden_value, torch.cat([s, e], -1))[..., 0]
-        return {"logp": logp, "value": value, "q_logit": self._fp32(self.q_head, s), "aux": self._fp32(self.aux_head, s)}
+        out = {"logp": logp, "value": value}
+        if need_aux:
+            out["q_logit"] = self._fp32(self.q_head, s)
+            out["aux"] = self._fp32(self.aux_head, s)
+        return out
 
 
 def combine(q: torch.Tensor, act: torch.Tensor, vw: ValueWeights = ValueWeights()) -> torch.Tensor:

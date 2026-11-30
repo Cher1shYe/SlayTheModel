@@ -223,51 +223,63 @@ class Game:
         out = np.zeros(HIDDEN_CARDS, np.int32)
         if self.want_hidden and self.rc.screen == sim.RunScreen.COMBAT:
             top = self.rc.battle.hidden_draw_order(HIDDEN_CARDS)
-            out[:len(top)] = np.asarray(top, np.int32) + 1
+            # 截断保护：防止将来扩展卡牌使编号超出 HIDDEN_VOCAB 触发 CUDA 嵌入越界崩溃
+            out[:len(top)] = np.clip(np.asarray(top, np.int32) + 1, 0, HIDDEN_VOCAB - 1)
         return out
 
     def next_decision(self, carried: float = 0.0) -> Step:
-        """Run until a decision needs the network (or the game ends)."""
+        """推进环境直到出现需要神经网络决策的局面（自动走完只有一个可选动作的强制步）。
+        跨局隔离保护：一旦当前这局在本步结束（done 首次变为 True），立刻锁定本局的结算奖励、info 与练习战自举画面 boot；
+        紧接着新开的那一局在走到首个多选决策前，哪怕出现强制步掉血甚至开局死亡，也绝不覆盖或污染上一局的数据。"""
         from .sim import sim
         from . import public_obs as p
-        reward, done, info, boot = carried, False, None, None
+        reward = carried
+        done = False
+        final_reward, final_info, final_boot = 0.0, None, None
+
+        def lock_episode(r_end: float, ep_info: dict, ep_boot=None):
+            nonlocal done, final_reward, final_info, final_boot
+            if not done:
+                final_reward, final_info, final_boot = reward + r_end, ep_info, ep_boot
+                done = True
+
         while True:
             if self.idle:
-                return Step(None, None, reward, done, info, boot)
+                return Step(None, None, final_reward if done else reward, done, final_info, final_boot)
             try:
                 if self.rc.is_terminal:
                     r, info = self._finish("won" if self.rc.won else "died")
-                    reward += r; done = True
+                    lock_episode(r, info)
                     continue
                 state = p.from_simulator(self.rc)
                 if self.mode == "practice" and self.rc.screen != sim.RunScreen.COMBAT:
-                    boot = pack(p.encode(state)) if state.actions else None
+                    boot = pack(p.encode(state)) if (not done and state.actions) else None
                     r, info = self._finish("practice_win")
-                    reward += r; done = True
+                    lock_episode(r, info, boot)
                     continue
                 if not state.actions:
                     r, info = self._finish("no_actions")
-                    reward += r; done = True
+                    lock_episode(r, info)
                     continue
                 d = self.driver.decide(state)
                 if d.verdict:
                     r, info = self._finish(d.verdict)
-                    reward += r; done = True
+                    lock_episode(r, info)
                     continue
                 if d.forced is not None:
                     r = self._advance(state, d.forced)
-                    if not done:                        # a new game's opening steps start at zero
+                    if not done:                        # 同一局内的自动强制步：奖励归入当前转移
                         reward += r
                     continue
                 self._state = state
-                return Step(pack(d.obs), d.allowed, reward, done, info, boot,
+                return Step(pack(d.obs), d.allowed, final_reward if done else reward, done, final_info, final_boot,
                             self._hidden() if self.want_hidden else None,
                             int(self.rc.floor), sum(self.fought.values()))
-            except Exception as exc:  # keep long runs alive; counted and logged by the trainer
+            except Exception as exc:  # 单局异常记入日志并换新局，不中断长程训练
                 self.errors += 1
                 r, info = self._finish("error")
                 info["error"] = "".join(traceback.format_exception_only(type(exc), exc)).strip()[:400]
-                reward += r; done = True; boot = None
+                lock_episode(r, info)
 
     def act(self, index: int) -> Step:
         if self.idle:
@@ -278,8 +290,8 @@ class Game:
             self.errors += 1
             r, info = self._finish("error")
             info["error"] = "".join(traceback.format_exception_only(type(exc), exc)).strip()[:400]
-            step = self.next_decision()     # keep the new game's fields (hidden input, floor, fight)
-            return Step(step.obs, step.allowed, r + step.reward, True, info, step.boot, step.hidden, step.floor, step.fight)
+            step = self.next_decision()     # 取新局的首个观察，不混入新局开场步的 reward 或 boot
+            return Step(step.obs, step.allowed, r, True, info, None, step.hidden, step.floor, step.fight)
         return self.next_decision(r)
 
 

@@ -1,6 +1,6 @@
 # SlayTheModel：交接说明
 
-更新：2026-11-26，America/Los_Angeles（新训练手册 docs/runbook.md 与 --size / --machine 预设、网络大小对比计划，DEVLOG 60；全部卡牌、药水逐行核对，DEVLOG 59；全部 299 件遗物逐行核对 v31，DEVLOG 58；第三轮日志：训练机是 24 GB 笔记本 5090、显存溢出，DEVLOG 57；遗物核对范围更正与生成牌通知，DEVLOG 56；Fur Coat 核查与遗物复查 v30，DEVLOG 55；遗物结算时机与遗物栏顺序、Lord's Parasol v29，DEVLOG 54；通关奖励 1.6，DEVLOG 53；两层时间尺度优势、折扣按层数，DEVLOG 52；价值目标归一化，DEVLOG 51；输入归一化 FEATURE_VERSION 12，DEVLOG 50；学习率预热按步数、网络端复查，DEVLOG 49；整局冒烟测试、遗物上限 64 v28，DEVLOG 48；5090 第二轮日志与速度分析，DEVLOG 47；5090 第一轮结果、练习战、价值函数隐藏信息开关、固定种子评估，DEVLOG 38；第一轮日志 debug，DEVLOG 39；C++ 测试段错误、BF16 精度、诊断日志，DEVLOG 40；六敌人数组修复 v22，DEVLOG 41；随机数调用逐处对照 v23，DEVLOG 42；药水效果对照 v24，DEVLOG 43；铁甲卡牌与能力对照 v25，DEVLOG 44；无色/事件牌、回合时序、A2/A4 观察 v26，DEVLOG 45；其他职业牌、充能球观察、遗物时序 v27，DEVLOG 46）。本文件是接手的唯一入口：第 0 节先说清**已办、缺口、待办**，细节按指向去 [docs/DEVLOG.md](docs/DEVLOG.md)（按节号）、[docs/plan.md](docs/plan.md)（训练方案与已定参数）、[docs/observation-checklist.md](docs/observation-checklist.md)（观察设计）、[docs/content-audit.md](docs/content-audit.md)（规则核对记录）。源码与本文不一致时以源码为准，并更新本文。
+更新：2026-11-29，America/Los_Angeles（全部事件/先古选项公开物品观察与遗物直连 FEATURE_VERSION 13、WOOD_CARVINGS 选项顺序修正、药水战斗内外确认，DEVLOG 62；第四轮 5090 日志定位、端到端显存/速度/训练正确性修复、主力网络切到 medium 69M 并补齐中文注释，DEVLOG 61；新训练手册 docs/runbook.md 与 --size / --machine 预设、网络大小对比计划，DEVLOG 60；全部卡牌、药水逐行核对，DEVLOG 59；全部 299 件遗物逐行核对 v31，DEVLOG 58；第三轮日志：训练机是 24 GB 笔记本 5090、显存溢出，DEVLOG 57；遗物核对范围更正与生成牌通知，DEVLOG 56；Fur Coat 核查与遗物复查 v30，DEVLOG 55；遗物结算时机与遗物栏顺序、Lord's Parasol v29，DEVLOG 54；通关奖励 1.6，DEVLOG 53；两层时间尺度优势、折扣按层数，DEVLOG 52；价值目标归一化，DEVLOG 51；输入归一化 FEATURE_VERSION 12，DEVLOG 50；学习率预热按步数、网络端复查，DEVLOG 49；整局冒烟测试、遗物上限 64 v28，DEVLOG 48；5090 第二轮日志与速度分析，DEVLOG 47；5090 第一轮结果、练习战、价值函数隐藏信息开关、固定种子评估，DEVLOG 38；第一轮日志 debug，DEVLOG 39；C++ 测试段错误、BF16 精度、诊断日志，DEVLOG 40；六敌人数组修复 v22，DEVLOG 41；随机数调用逐处对照 v23，DEVLOG 42；药水效果对照 v24，DEVLOG 43；铁甲卡牌与能力对照 v25，DEVLOG 44；无色/事件牌、回合时序、A2/A4 观察 v26，DEVLOG 45；其他职业牌、充能球观察、遗物时序 v27，DEVLOG 46）。本文件是接手的唯一入口：第 0 节先说清**已办、缺口、待办**，细节按指向去 [docs/DEVLOG.md](docs/DEVLOG.md)（按节号）、[docs/plan.md](docs/plan.md)（训练方案与已定参数）、[docs/observation-checklist.md](docs/observation-checklist.md)（观察设计）、[docs/content-audit.md](docs/content-audit.md)（规则核对记录）。源码与本文不一致时以源码为准，并更新本文。
 
 ## 0. 现状
 
@@ -14,13 +14,13 @@
 
 **已定决策**（用户 2026-11-18 / 19，详见 plan 第 6、6.2、7 节）：
 - 一个网络打整局；**从零开始纯 PPO**；直接在 A10 上训练和评估；**MCTS 教师 / 战斗先验蒸馏路线放弃**（plan 第 7 节）。
-- **网络**：宽 768、局外 12 层 + 战斗 12 层，实测 217.4M 参数（用户拍板，不再改小）。其他超参按比例（plan 第 6.2 节）。
+- **网络**：早期第 1–4 轮用 `large`（宽 768、12+12 层，218.1M）；**2026-11-29 用户拍板将主力重心切到 `medium`（宽 512、局外 8 层 + 战斗 8 层，69.4M 参数，学习率 4.5e-5）**，兼顾策略容量与 3 天 A100 可完成的更新步数（约 3,400 次更新）；`large` 配置完整保留，`small`（31.8M）可作对照（plan 第 6.3 节、DEVLOG 61）。
 - **奖励**：初始用 Zero-Search 数值——每层 +0.01、精英 +0.02、Boss +0.1、通关 +1、死亡 −0.1、血量势函数 0.1；**2026-11-24 起通关改为 +1.6**（配合每层折扣 0.99，DEVLOG 53）；全部是参数，**奖励项要能随时加**。
 - **练习战**：40% 环境只打单场战斗（从整局存下的战斗开始快照读档、每次重新打乱隐藏随机）；输 −0.1，赢用战后状态的价值估计结算；抽样权重 Boss 6、精英 3、普通 1，再按最近死亡率和掉血加权。
 - **防卡死 / 防循环**：敌人血量合计 20 个玩家回合没创新低判负、一回合内回到同一局面强制结束回合、一局最多 5,000 决策、判负记 −0.1；**这些规则属于 AI 驱动层**（训练和上线同一份代码），不改模拟器和游戏（DEVLOG 第 26 节）。
 - **价值头**：标量；原三个 Boss 概率留作辅助输出。**价值函数看不看隐藏信息做成开关**，先用只看公开信息的版本。
-- **观察**：做清单 A–E（F 暂不做）；**观察空间要能变**（`FEATURE_VERSION` 写入检查点，不符拒绝加载）；招式预测带概率；事件只给文字里写明的结果；卡牌稀有度保底计数可以给；**事件选项提示不做，另有人做**。
-- **可用算力**：A100 约 3 天有效训练时间（也能用 H100）；217M 在 A100 上估计每秒 300–500 决策（未实测）。**用户 2026-11-20 定：先上 5090（2.2 节）测速和跑第一段，再去 A100。** 2026-11-26：用户自己出钱、要求不白花；先在免费的 5090 上对比网络大小（每次 ≤ 12 小时），再按实测转 A100；H100 更贵，先不用。
+- **观察**：做清单 A–E（F 暂不做）；**观察空间要能变**（`FEATURE_VERSION` 写入检查点，不符拒绝加载）；招式预测带概率；事件只给文字里写明的结果；卡牌稀有度保底计数可以给；**2026-11-29 起事件与先古选项的公开物品和数值提示已全部补齐，8 位先古统一走遗物实体直连**（DEVLOG 62）。
+- **可用算力**：**2026-11-29 用户更新**：不再使用 A100，改用免费的本地 **24 GB 笔记本 5090** 配合 Google AI Pro 订阅自带的 **Colab L4（24 GB）** 训练（`--machine 5090` 与 `--machine l4`，手册见 [docs/runbook.md](docs/runbook.md)）。
 
 ### 0.2 已办
 
@@ -48,7 +48,7 @@
 
 **原生对照 `parity/`**：无界面宿主能启动真实 DLL 并导出公开状态。最强实测证据：种子 `PARITY0001`（A10 铁甲）从 Neow 到首战、领奖、回地图的 **31 个动作 / 32 个决策点**，完整公开事实、网络输入张量、合法动作集合逐步一致（DEVLOG 11–12，固定样例 `parity/fixtures/native-public-first-combat-rewards-parity0001-a10/`）。此后新增的观察字段在这份旧录制上以 `legacy_capture=True` 回放（两边都去掉、报告标“未覆盖”）。
 
-**公开观察 `spire.public/1`（`FEATURE_VERSION=12`，所有输入有界 ≤ 6，DEVLOG 50）**：原生和模拟器各自导出公开事实，经同一个 `train/spire_rl/public_obs.py` 编码，同一网络、同一候选语义；原生 actionId / C++ UID 只用于执行。真实选择全部保留（DEVLOG 12）。观察清单 **A–E 已全部完成**（DEVLOG 27–34）：
+**公开观察 `spire.public/1`（`FEATURE_VERSION=13`，所有输入有界 ≤ 6，DEVLOG 50、62）**：原生和模拟器各自导出公开事实，经同一个 `train/spire_rl/public_obs.py` 编码，同一网络、同一候选语义；原生 actionId / C++ UID 只用于执行。真实选择全部保留（DEVLOG 12）。观察清单 **A–E 及事件/先古选项提示已全部完成**（DEVLOG 27–34、62）：
 
 | 项 | 内容 | 实现 | 主要验证 |
 | --- | --- | --- | --- |
@@ -63,6 +63,7 @@
 | A2 | 怪物当前招式 + 后两步概率 | C++ `predict_monster_moves` | 13,131 次实际出招全在候选内，频率与概率吻合 |
 | A6 | 选牌用途与来源（40 种用途） | C++ 导出 + `PURPOSES` | C++/Python 词表锁定一致 |
 | 充能球 | 队列里的球、当前被动值和激发值、槽位数；A4 计入回合末被动（DEVLOG 46） | C++ 导出 + `public_tactics.py` | 带 Cold Snap 等牌的预览审计 0 差异 |
+| 事件与先古选项 | 8 位先古统一走 `neow_relic` 直连遗物实体；全部 57 个普通事件的动态/静态公开遗物、卡牌、药水、附魔及金血变化直连对应候选（DEVLOG 62） | C++ `public_event_options` + `public_obs.py` | 对照全部 65 个原生事件/先古源码；8 位先古与动态事件单测、NoSL 与有界检查通过 |
 
 另外：公开状态补上了 Osty（死灵召唤物，替玩家挡攻击伤害）的血量和充能球（DEVLOG 46）；每张牌打几下的表 `cardHits` 从原生出牌代码解析生成。每个决策：公开状态约 0.5 毫秒、编码约 0.5 毫秒、平均约 103 个实体。所有新观察都通过“只改隐藏随机、观察逐位不变”的 NoSL 检查。
 
@@ -82,14 +83,16 @@
 
 **5090 第三轮（2026-11-25，训练机上叫 `runs/5090-train4`，本机日志 `runs/5090-train3/log.jsonl`，DEVLOG 57）**：v30、`--micro 256`，9 小时 15 次更新、98 万决策，0 异常。**训练机是 24 GB 的笔记本 5090**（之前手册按 32 GB 写，错了）。已确认显存溢出：前 7 次更新实际占用 20–22.5 GiB、保留 60–69 GiB（超过显卡总量），每次更新约 45–52 分钟；一次 OOM 后缓存被释放，降到约 22–26 分钟，但保留量仍高于总量，还在溢出，仍是第一轮的 3 倍多。学习效果按每次更新算正常（更新 15 平均 6.8 层，与前两轮相同；价值解释方差 0.80，第二轮同期 0.45；`value_ev_macro` 升到 0.25）。
 
+**5090 第四轮（2026-11-28，日志 `runs/5090-large/log.jsonl`，DEVLOG 61）**：v31、`--size large --machine 5090`（`micro=128, micro_tokens=16000`），8.1 小时 35 次更新、229 万决策，0 异常；平均层数 3.4 → 9.4，价值解释方差 0.85，`value_ev_macro` 0.43。**查清了降了 micro 仍溢出变慢的根因**：活跃张量峰值 `peak_allocated` 仅 11.4 GiB，但逐批可变长度未对齐且未开 `expandable_segments` 导致缓存池碎片使 `peak_reserved` 冲到 24.3–25.1 GiB（> 23.86 GiB，`free_after=0.0`），Windows 静默借用系统内存使采样推理从 59 秒慢到 145 秒；第 31 次更新进第二幕水晶球（240+ 候选动作）再推高显存。**2026-11-29（DEVLOG 61）已全面修复**：开启 `expandable_segments:True` + `--max-vram-frac 0.92` 硬上限、`M/K` 16 对齐、候选动作数 `C` 计入 token 上限、EMA 移至 CPU 并改为按步数平滑、PopArt 价值头缩放、TF32 + 主干残差 BF16、去掉每小批 GPU 同步与 WSL2 读盘开销、锁定跨局终步边界，并将主力切到 `medium`（69.4M）。
+
 **训练框架补完（2026-11-22，DEVLOG 38，只在本机 CPU 小网络验证，未上 GPU）**：
 - 练习战（`--practice`，默认 0.4）：存“进战斗前一刻”的状态，读档后只换战斗随机流、走原本的开战流程，所以起手牌、怪物血量、意图都重新随机；不用旧的 `resample_hidden`（它不换起手牌，还会打乱公开的弃牌堆）。
 - 价值函数看隐藏信息（`--value-hidden`，默认关）：第一版只看抽牌堆顶 10 张的顺序，策略读不到。
 - 评估：`python -m spire_rl.evaluate --checkpoint <ema.pt>`，1,000 个固定种子、取最大、Wilson 95% 区间。
 
-**测试现状**：C++ 65/65、训练 Python 105 通过 + 1 跳过（需 CUDA 的 BF16 测试）、parity 93 项 + 109 子项；注册表、怪物数值、卡牌编码三项审计通过；63 个 C++ 测试程序在本机 clang 的 AddressSanitizer + UBSan 下干净（训练机 g++ 未复测）。
+**测试现状**：C++ 65/65、训练 Python 114 通过 + 1 跳过（需 CUDA 的 BF16 测试）、parity 93 项 + 109 子项；注册表、怪物数值、卡牌编码三项审计通过；63 个 C++ 测试程序在本机 clang 的 AddressSanitizer + UBSan 下干净（训练机 g++ 未复测）。
 
-**尚未提交（v31）**：DEVLOG 38–58 的改动（含 `sim/bindings/bindings.cpp` 新增接口）和本文件都只在工作区；最新提交是 `973fc0b`（BF16 地图消息修复）。按约定由用户自行提交；`sim/` 变了，发布时要同步 `v111_simulator`。
+**尚未提交（v31 + DEVLOG 61–62）**：DEVLOG 38–62 的改动（含 `sim/bindings/` 新增接口与 `WOOD_CARVINGS` 映射修正）和本文件都只在工作区；最新提交是 `973fc0b`（BF16 地图消息修复）。按约定由用户自行提交；`sim/` 变了，发布时要同步 `v111_simulator`。
 
 ### 0.3 缺口
 
@@ -102,7 +105,7 @@
 - 冒烟脚本的假失败（DEVLOG 59）：`smoke_full_runs.py` 塞遗物模式在卡牌选择挂起时直接 `add_relic`，遗物进了待领取队列却没从遗物袋取出，随后 Large Capsule 又抽到它而报错（种子 2175，Pendulum）。正常游戏不会出现；脚本以后可改成塞遗物前先从袋里移除，或挂起时不塞。
 
 #### 0.3.2 观察（按设计的边界或未做）
-- 事件选项提示里的物品：不做，另有人做。
+- 事件与先古选项提示（DEVLOG 62）：界面文字与悬浮提示明写的动态/静态遗物、卡牌、药水、附魔及金币/血量变化已全部进观察并直连实体；点击后才掷骰揭晓的盲抽结果（如 Welcome to Wongo's 特价筐、Doll Room 首屏随机抽、Trash Heap）按 NoSL 保持隐藏。
 - 遗物的“本场是否已触发”等额外状态未导出（已有状态/计数/蜡封/熔化）。
 - A3 不考虑出牌顺序和抽牌；A4 不含敌人回合中一个敌人给另一个加力量这类中途变化，也不含下回合开始时的掉血（Inferno、中毒、Crimson Mantle）。
 - B 口径（DEVLOG 35）：我方一侧精确，算不准标未知；对敌伤害**不含敌人自身的防御与反应**（滑溜、Skittish 等，留给网络学）；会反击或改变敌人本回合行动的敌方能力被打到、改变敌人本回合的牌（上虚弱、减力量）、抽牌/加牌而回合结束受手牌影响时，“出牌后结束回合掉血”标未知；只对复核过源码的卡池（铁甲、无色、事件、诅咒、状态、衍生）给数。
@@ -111,7 +114,7 @@
 - 充能球已进公开观察（DEVLOG 46）。A4 按队列结算 Frost、Lightning、Glass 的回合末被动；Hailstorm、Consuming Shadow 和双触发的 Glass 标未知。
 
 #### 0.3.3 原生端欠账（上线原生客户端前必须补；在模拟器里训练不受影响）
-1. 已写好但**未编译、未实跑**的宿主 C# 导出：本幕遭遇（D）、牌面显示值（A1）、Osty 血量、充能球。这台 Mac（`~/Workspace/SlayTheModel`）没有游戏备份，需在有游戏的机器上编译。
+1. 已写好但**未编译、未实跑**的宿主 C# 导出：本幕遭遇（D）、牌面显示值（A1）、Osty 血量、充能球、事件与先古动态选项提示（`DescribeEventOptionHint`，DEVLOG 62）。这台 Mac（`~/Workspace/SlayTheModel`）没有游戏备份，需在有游戏的机器上编译。
 2. **A2 招式预测的原生端未写**：宿主要读原生 MoveStateMachine，按同样规则推算。
 3. **A6 选牌用途映射未写**：原生选牌界面 → `PURPOSES` / `service`。
 4. 补完后录一段新的原生记录，用完整对照（非 legacy）核对所有新字段。现在的 `from_native` 缺这些字段会直接报错，不会默默补零。
@@ -123,21 +126,19 @@
 
 #### 0.3.5 训练框架（2026-11-23 复查）
 - 练习战已在第二、三轮的 GPU 上跑过；隐藏信息开关、评估脚本**只在本机 CPU 验证**（评估脚本 2026-11-26 用 small 预设在 CPU 上跑通），未在 GPU 上运行，BF16 下的隐藏价值分支也未实跑。
-- **网络大小**：217M 是用户 2026-11-19 拍板的；按第一、三轮实测，5090 上每次更新约 7 分钟（溢出时 25–50 分钟），3 天只能做几百次更新，AlphaDefect（约 2,000 万参数）3 天约 5.4 万次。用户 2026-11-26 同意先在 5090 上对比 large 和 small 再定（plan 6.3、DEVLOG 60）。small 等预设的学习率只是按宽度换算，没调过。
+- **网络大小**：用户 2026-11-29 拍板主力切到 **`medium`（69.4M）**（plan 6.3、DEVLOG 61），`large`（218.1M）保留配置、`small`（31.8M）可作对照。预设学习率按宽度反比换算（3e-5 × 768 / 宽度）。
 - 价值函数“隐藏信息”第一版只看抽牌堆顶 10 张，是否做成更强的全知版本等网络架构讨论后由用户定；效果未验证，默认关闭。
 - 第一轮日志里的 1 局异常 `Finished card identity capacity`：v27 起这张表只记 Fetch，不会再由普通出牌触发（DEVLOG 46）。那局为什么一回合出现 160 张以上不同的牌**仍未查清**（DEVLOG 39）；新日志的异常会带种子，再出现可重放。
 - `native_step3_events` 的 `-11`：本机确认是测试程序栈不够，`sim/build.py` 已提高测试栈（DEVLOG 40），**训练机 g++ 未复测**。
-- 第二、三轮更新变慢（DEVLOG 47、57）：**已确认是显存溢出**（训练机只有 24 GB，micro 256 实际占用约 22 GiB）；24 GB 下改用 `--micro 128 --micro-tokens 16000`（已写进 `--machine 5090` 预设），速度能否回到第一轮未实测；学习率预热已改为按优化器步数（`--warmup-steps 100`，约 3 次更新，DEVLOG 49）。
-- 网络端复查（DEVLOG 49），**都要新开一轮才能改**（改编码或价值头含义，第二轮检查点不能续训）：① 输入归一化**已做**（DEVLOG 50，FEATURE_VERSION 12）；② 价值目标归一化**已做**（DEVLOG 51；实测价值梯度原来只有策略的约 1/1000，归一化后约 1/40）；③ 两层时间尺度优势（战斗内 GAE + 局外半马尔可夫 GAE）、折扣按层数 0.99、分组标准化**已做**（DEVLOG 52，`--credit flat` 保留旧做法）。都未在 GPU 上跑过；第三轮的学习效果要和旧做法对照。
-- 第一轮日志 debug（DEVLOG 39）：已修 32 样本小批误触发 KL 早停；第三轮用过 `--ent-updates 450`，网络大小对比两边都用默认 3000（DEVLOG 60）。解释方差、死亡层数、分段耗时已加入日志（DEVLOG 40）。
+- 第二、三、四轮更新变慢（DEVLOG 47、57、61）：**已确认是显存溢出与缓存池碎片**（第四轮 `peak_allocated` 仅 11.4 GiB，碎片使 `peak_reserved` 达 25.1 GiB > 23.86 GiB）；DEVLOG 61 已加 `expandable_segments:True`、`--max-vram-frac 0.92`、16 对齐、候选数 `C` 限流与 CPU EMA，待在 5090 上按新 `runbook.md` 实测确认。
+- 网络端复查（DEVLOG 49、61）：① 输入归一化**已做**（DEVLOG 50，FEATURE_VERSION 12）；② 价值目标归一化 + PopArt 输出层平滑缩放**已做**（DEVLOG 51、61）；③ 两层时间尺度优势（战斗内 GAE + 局外半马尔可夫 GAE）、折扣按层数 0.99、分组标准化**已做**（DEVLOG 52，`--credit flat` 保留旧做法）。
 
 ### 0.4 待办（按顺序）
-1. **（用户）按 [docs/runbook.md](docs/runbook.md) 做 5090 上的网络大小对比**（用户 2026-11-26 定）：更新代码到 v31、编译测试 → 四种大小测速 → small 从零 12 小时 → large 从零 12 小时 → 两个都评估。第三轮 `runs/5090-train4`（v30、15 次更新）不再续跑。用户自己出钱 / 用 A100 额度，要求“不能白花、每一步小心”：每一步结果回来后先分析再走下一步。提交时 v27–v31 和本次一起提交；发布时同步 `v111_simulator`。
-2. **对比结果分析**（收到日志后）：按同样墙钟时间和同样样本数比较两边的 `floor_mean`、练习战精英 / Boss 胜率、`value_ev_macro`、评估成绩，给用户明确结论：A100 上用哪种大小、多少额度预计到什么程度。
-3. **A100**：先测速（手册第 6 步，半小时以内），再按测速和第 2 项的结论正式训练；可从 5090 的运行目录接着跑。
-4. ~~遗物、卡牌、药水逐行核对~~ 已完成（DEVLOG 58–59，`docs/item-audit.json`）。**下一步：能力（Powers）逐个核对**（用户 2026-11-25 同意，择时开始；本机可做，估计连续 3–5 小时）：玩家一侧能力优先，方法同 DEVLOG 58–59，结论写进同一台账的 `power` 类别（`item_side_by_side.py power <NAME>_POWER` 已支持并排查看；`item_audit_mark.py power ...` 已支持）。剩余：其他职业 35 件遗物、10 种药水未实现（铁甲拿不到），重放其他职业对局前要补。
-5. 原生端欠账（0.3.3），在上线原生客户端之前完成。
-6. 原生对照扩大：奖励、商店、遗物选牌、药水、复活场景；用户计划提供几十局 AlphaDefect 静默/储君对局记录，到时在模拟器里重放核对。
+1. **（用户）按更新后的 [docs/runbook.md](docs/runbook.md) 在 5090 / Colab L4 上测速并跑主力 `medium`（69M）**（用户 2026-11-29 定，不再用 A100）：同步代码编译核对版本（`v31`, `FEATURE_VERSION=13`）→ `--bench` 测速与显存检查 → 5090 本地训 `medium`、Colab L4 挂载 Google Drive 独立跑对照或接力续训 → 1,000 种子评估。提交时 v27–v31 与 DEVLOG 61–62 一起提交；发布时同步 `v111_simulator`。
+2. **结果分析**（收到日志后）：检查 `peak_reserved`、`free_after`、每秒决策数、`floor_mean`、练习战精英/Boss 胜率、`value_ev_macro` 和评估胜率。
+3. ~~遗物、卡牌、药水逐行核对~~ 已完成（DEVLOG 58–59，`docs/item-audit.json`）。**下一步：能力（Powers）逐个核对**（用户 2026-11-25 同意，择时开始；本机可做，估计连续 3–5 小时）：玩家一侧能力优先，方法同 DEVLOG 58–59，结论写进同一台账的 `power` 类别（`item_side_by_side.py power <NAME>_POWER` 已支持并排查看；`item_audit_mark.py power ...` 已支持）。剩余：其他职业 35 件遗物、10 种药水未实现（铁甲拿不到），重放其他职业对局前要补。
+4. 原生端欠账（0.3.3），在上线原生客户端之前完成。
+5. 原生对照扩大：奖励、商店、遗物选牌、药水、复活场景；用户计划提供几十局 AlphaDefect 静默/储君对局记录，到时在模拟器里重放核对。
 
 ### 0.5 等外部
 - 同学对怪物部分的原生对比核查结果：收到后先按原生源码确认，再改 C++、跑测试、记 DEVLOG、必要时升 ruleset。
@@ -179,14 +180,14 @@ KMP_DUPLICATE_LIB_OK=TRUE PYTHONPATH=.:train $PY -m spire_rl.play_cli --seed MYS
 KMP_DUPLICATE_LIB_OK=TRUE PYTHONPATH=.:train $PY -m parity.card_encoding_audit --out docs/card-encoding-audit.json   # 卡牌身份/编码与原生一致性
 ```
 
-### 2.2 训练（5090 / A100）：看 [docs/runbook.md](docs/runbook.md)
+### 2.2 训练（5090 / Colab L4）：看 [docs/runbook.md](docs/runbook.md)
 
-**训练的操作手册只有 `docs/runbook.md` 一份**（2026-11-26 起；旧的“第三轮操作手册”和 A100 段已删除，历史见 DEVLOG 37–57）。手册写给在训练机上操作的人，要求精神不好时也能照做：只放命令、正常的样子、要发回来的东西、出问题怎么办和参数表。改训练命令或参数时同步改手册，并保持这个风格。
+**训练的操作手册只有 `docs/runbook.md` 一份**（2026-11-29 精简更新：不再使用 A100，只写测速、本地 5090 训练、Colab L4 训练和续训步骤）。改训练命令或参数时同步改手册，并保持精炼风格。
 
-- 两个预设（`train/spire_rl/ppo.py` 的 `SIZES` / `MACHINES`）：`--size large|medium|small|tiny` 决定网络和学习率（218M / 69M / 32M / 11M，学习率 3e-5 × 768 / 宽度），同一个 `--run` 不能改；`--machine 5090|a100` 只设采样进程、`--micro`、`--micro-tokens`，不改梯度，中途可改。不加预设时仍是第 1–3 轮的默认值（large、micro 256）。
+- 两个预设（`train/spire_rl/ppo.py` 的 `SIZES` / `MACHINES`）：`--size large|medium|small|tiny` 决定网络和学习率（218M / **69M 主力** / 32M / 11M，学习率 3e-5 × 768 / 宽度），同一个 `--run` 不能改；`--machine 5090|l4|a100` 只设采样并发（5090 为 `6×16`；L4 读取可用 CPU 并封顶 `min(12, CPU-2)×16`）、`--micro`、`--micro-tokens`（5090 与 L4 均为 24 GB 显存，设 `128 / 16000`；`a100` 保留备查），不改梯度，中途换机器可改。
 - 每次启动在 `--run` 目录追加一行 `sessions.jsonl`（时间、起始更新、ruleset、参数量、全部参数）。
 - **5090 训练机**：Windows `LegionB` + WSL2，RTX 5090 **笔记本版 24 GB**、WSL 里 8 个线程，**这就是全部配置，不要再问**。Conda `slay`（Python 3.12），仓库 `/mnt/c/Users/yebohou/SlayTheModel`，第一次配置时 `pip install -e train`。只能在用户工作时间用，每次不超过 12 小时（`--hours 11.5`）；硬盘小，只留两份检查点。该机 CPU 不支持 BF16 反向（GPU 上不受影响）。
-- **A100**：有额度限制，配置（CPU 数、显存 40/80 GB、是否按作业限时）还不知道，手册第 6 步先让用户发回 `nproc`、`nvidia-smi` 和测速。H100 也可用但更贵，用户 2026-11-26 决定先不用。
+- **Colab L4**：用户使用 Google AI Pro 订阅每月自带的 200 计算单元跑 **L4（24 GB，Ada 架构支持硬件 BF16 + TF32，切勿选不支持 BF16 的 T4）**；`--run` 指到挂载的 Google Drive 路径防断线丢盘。
 - 速度参考：模拟器每个决策 CPU 约 1.6 毫秒，5090 上 6 个进程采样上限约每秒三千多决策；218M 的瓶颈在 GPU，小网络可能变成 CPU 瓶颈。
 - **按约定实验由用户启动和停止。**
 
@@ -230,5 +231,5 @@ KMP_DUPLICATE_LIB_OK=TRUE PYTHONPATH=.:train $PY -m parity.card_encoding_audit -
 模拟器子集可独立编译并跑 C++ 固定样例测试、`sim/tools/audit_monster_numbers.py`；准备阶段已在隔离目录重新编译，51/51 C++ 测试通过。完整注册审计 `audit_native_registry.py` 依赖 `train/spire_rl/public_catalog.json`，应在完整工作区执行；重新生成原生内容还需要本地 `artifacts/native-source/`。
 
 - 目标原生：`v0.111.0 / 41cef1ea`，DLL SHA-256 `9cb4f1ad8c9f284aa8fec3122ffd6d780bbf543d875c817abdd12ff63fbf12b4`。
-- 模拟器 ruleset `native-41cef1ea-port-v31`；宏观观察 `MACRO_OBS_VERSION=4`（96 列）；战斗实体观察 `COMBAT_OBS_VERSION=5`（112 列）；扁平公开观察 `PUBLIC_OBS_VERSION=19`（v19 起遗物上限 64）；`ACTION_SCHEMA_VERSION=15`；快照 v20（v20 起遗物数组 64 格，含 v29 的回合流程额外回合标记与 Lord's Parasol 购买进度；v19 起每敌人出牌状态覆盖 6 个敌人槽位；v18 起 Unmovable 计数改为本回合 / 本次出牌的获得格挡记录数；v17 起 Fur Coat 标记坐标等遗物状态；v16 起 Goopy 写回牌组的状态；v15 起逃跑金币比例状态；v14 起 CurlUp 来源 UID 和 Aeonglass CardsLeft 使用空闲辅助槽；旧快照拒绝）。**默认 `NativeProgressContext` 是全解锁老玩家**（用户 2026-11-18 指定），`init` / `init_seed` 的第一幕按原生在 Overgrowth / Underdocks 间各 50%；需要固定第一幕或复现旧录制时用 `init_seed_with_context(种子, 进阶, 第一幕, progress)`。公共双端契约 `spire.public/1`，**`public_obs.FEATURE_VERSION=12`**（检查点记录，不符拒绝加载）；实体行 `NUM=768` 列，动作候选行 `CAND_NUM=544` 列（语义描述字节上限 495），各新增特征的列位置见 `docs/observation-checklist.md` 末尾“编码布局”；它是独立新布局，旧网络默认仍使用 legacy 布局，新模型需设置 `UnifiedNetConfig(observation_schema="spire.public/1")`。敌人上限 6；观察新字段只追加在行尾，宏观卡片进度固定放 `num[78]`，保留 `num[79]` 的选中标记。`train/spire_rl/obs.py` 仍按固定下标读玩家行。`CARD_COUNT=597`（含 INVALID 与保留的 Grapple 槽），`Card` 仍为 304 字节。
+- 模拟器 ruleset `native-41cef1ea-port-v31`；宏观观察 `MACRO_OBS_VERSION=4`（96 列）；战斗实体观察 `COMBAT_OBS_VERSION=5`（112 列）；扁平公开观察 `PUBLIC_OBS_VERSION=19`（v19 起遗物上限 64）；`ACTION_SCHEMA_VERSION=15`；快照 v20（v20 起遗物数组 64 格，含 v29 的回合流程额外回合标记与 Lord's Parasol 购买进度；v19 起每敌人出牌状态覆盖 6 个敌人槽位；v18 起 Unmovable 计数改为本回合 / 本次出牌的获得格挡记录数；v17 起 Fur Coat 标记坐标等遗物状态；v16 起 Goopy 写回牌组的状态；v15 起逃跑金币比例状态；v14 起 CurlUp 来源 UID 和 Aeonglass CardsLeft 使用空闲辅助槽；旧快照拒绝）。**默认 `NativeProgressContext` 是全解锁老玩家**（用户 2026-11-18 指定），`init` / `init_seed` 的第一幕按原生在 Overgrowth / Underdocks 间各 50%；需要固定第一幕或复现旧录制时用 `init_seed_with_context(种子, 进阶, 第一幕, progress)`。公共双端契约 `spire.public/1`，**`public_obs.FEATURE_VERSION=13`**（检查点记录，不符拒绝加载）；实体行 `NUM=768` 列，动作候选行 `CAND_NUM=544` 列（语义描述字节上限 495），各新增特征的列位置见 `docs/observation-checklist.md` 末尾“编码布局”；它是独立新布局，旧网络默认仍使用 legacy 布局，新模型需设置 `UnifiedNetConfig(observation_schema="spire.public/1")`。敌人上限 6；观察新字段只追加在行尾，宏观卡片进度固定放 `num[78]`，保留 `num[79]` 的选中标记。`train/spire_rl/obs.py` 仍按固定下标读玩家行。`CARD_COUNT=597`（含 INVALID 与保留的 Grapple 槽），`Card` 仍为 304 字节。
 - 模拟器的已知差异和未验证部分见 DEVLOG 第 2.4、11–14 节：**没有完成整局原生对照**；怪物 A8/A9 数值边界已核对；v15 按源码核对了 A1–A7、A10 的局外效果（A6 删牌价已修）。当前最强真实战斗执行证据仍为单个种子从 Neow 到首战、领奖并回地图的 31 步完整公共契约对照。

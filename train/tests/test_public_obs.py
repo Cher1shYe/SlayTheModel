@@ -227,3 +227,211 @@ def test_v18_fur_coat_marks_are_public_map_quests_in_appended_slot():
     assert sum(int(r[17]) for r in rows) == 8 and all(int(r[16]) == 0 for r in rows)
     old = [before.num[i] for i in range(len(before.kind)) if int(before.kind[i]) == 5]
     assert all(int(r[17]) == 0 for r in old)
+
+
+def _catalog_maps():
+    from pathlib import Path
+    lock = json.loads((Path(__file__).resolve().parents[2] / "sim/content/registry_identity_lock.json").read_text())
+    cats = {cat: {e["key"]: e["id"] for e in items} for cat, items in lock["categories"].items()}
+    rc = initial()
+    ev_ids = {}
+    for eid in range(100):
+        copy = rc.clone()
+        if copy.begin_event(eid) and copy.event_name:
+            ev_ids[copy.event_name] = eid
+    return cats, ev_ids
+
+
+def test_all_ancients_route_via_neow_relic_and_expose_dynamic_relic_hints():
+    """全部 8 位先古均走 neow_relic 路线直接指向遗物实体本身，并导出先古遗物动态附带卡牌/遗物/职业池。"""
+    from parity.action_contract import ANCIENT_EVENTS, ANCIENT_MODELS, native_screen
+    cats, ev_ids = _catalog_maps()
+    assert set(ANCIENT_EVENTS) == {"NEOW", "DARV", "OROBAS", "PAEL", "TEZCATARA", "NONUPEIPE", "TANX", "VAKUU"}
+    for model_id in ANCIENT_MODELS:
+        assert native_screen({"screen": "NEventRoom", "surfaceModelId": model_id}) == "neow"
+
+    seen_dusty = seen_sea_glass = seen_touch = seen_tooth = False
+    for ancient in sorted(ANCIENT_EVENTS):
+        for seed_idx in range(24):
+            rc = sim.RunContext()
+            rc.init_seed(f"ANC_{ancient}_{seed_idx}", 10)
+            assert rc.begin_event(ev_ids[ancient])
+            state = p.from_simulator(rc)
+            obs = p.encode(state)
+            assert float(np.max(np.abs(obs.num))) <= 6.0 and float(np.max(np.abs(obs.cand_num))) <= 6.0
+            relic_actions = [(i, a) for i, a in enumerate(state.actions) if a.key.kind == "neow_relic"]
+            assert len(relic_actions) == 3, f"{ancient} should expose 3 neow_relic options"
+            assert not any(a.key.kind == "event_option" for a in state.actions)
+            for idx, act in relic_actions:
+                r_name = act.key.args[0]
+                t1 = int(obs.cand_t1[idx])
+                assert t1 >= 0 and int(obs.kind[t1]) == 8, f"{ancient}:{r_name} cand_t1 must point to RELIC offer entity"
+                opt_info = state.facts["eventOptions"].get("RELIC." + r_name)
+                if r_name == "DUSTY_TOME":
+                    seen_dusty = True
+                    assert opt_info is not None and opt_info["card"] is not None
+                    assert opt_info["card"]["upgrade"] >= 1
+                    t2 = int(obs.cand_t2[idx])
+                    assert t2 >= 0 and int(obs.kind[t2]) == 7
+                elif r_name == "SEA_GLASS":
+                    seen_sea_glass = True
+                    assert opt_info is not None and opt_info["characterPool"] in p._CHARACTER_POOLS
+                    pool_slice = obs.cand_num[idx, p.EVENT_HINT_OFFSET + 9 : p.EVENT_HINT_OFFSET + 14]
+                    assert float(pool_slice.sum()) == 1.0
+                elif r_name == "TOUCH_OF_OROBAS":
+                    seen_touch = True
+                    assert opt_info is not None and opt_info["relic"] == "RELIC.BLACK_BLOOD"
+                    t2 = int(obs.cand_t2[idx])
+                    assert t2 >= 0 and int(obs.kind[t2]) == 8
+                elif r_name == "ARCHAIC_TOOTH":
+                    seen_tooth = True
+                    assert opt_info is not None and opt_info["card"] is not None
+                    assert opt_info["card"]["modelId"] == "CARD.BREAK"
+                    t2 = int(obs.cand_t2[idx])
+                    assert t2 >= 0 and int(obs.kind[t2]) == 7
+            # 选中任一先古遗物后：若挂起选牌则进入 card_selection，若直接进入结束页则走 neow_proceed 而非 event_proceed
+            assert p.step_simulator(rc, state, relic_actions[0][0])
+            if rc.screen == sim.RunScreen.EVENT and rc.event_page == 127 and not rc.card_grid_kind and not rc.event_card_selection:
+                after = p.from_simulator(rc)
+                assert any(a.key.kind == "neow_proceed" for a in after.actions)
+    assert seen_dusty and seen_sea_glass and seen_touch and seen_tooth
+
+
+def test_dynamic_and_static_event_options_link_visible_items_without_nosl_leak():
+    """核验普通事件动态/静态物品直连、WOOD_CARVINGS 正确顺序及隐藏随机不泄漏（NoSL）。"""
+    cats, ev_ids = _catalog_maps()
+    relic_id = cats["RELIC"]
+    pot_id = cats["POTION"]
+
+    # 1. WELCOME_TO_WONGOS：FEATURED_ITEM 暴露具体稀有遗物，BARGAIN_BIN 绝不泄露未揭晓普通遗物
+    rc = initial()
+    assert rc.add_relic(relic_id["OLD_COIN"])  # +300 金币，解锁全部三档选项
+    assert rc.begin_event(ev_ids["WELCOME_TO_WONGOS"])
+    state = p.from_simulator(rc)
+    obs = p.encode(state)
+    by_opt = {a.key.args[1]: (i, a) for i, a in enumerate(state.actions) if a.key.kind == "event_option"}
+    feat_idx, _ = by_opt["WELCOME_TO_WONGOS.pages.INITIAL.options.FEATURED_ITEM"]
+    bin_idx, _ = by_opt["WELCOME_TO_WONGOS.pages.INITIAL.options.BARGAIN_BIN"]
+    feat_info = state.facts["eventOptions"]["WELCOME_TO_WONGOS.pages.INITIAL.options.FEATURED_ITEM"]
+    assert feat_info["relic"].startswith("RELIC.") and feat_info["goldDelta"] == -200
+    assert int(obs.kind[int(obs.cand_t1[feat_idx])]) == 8
+    assert obs.cand_num[feat_idx, p.EVENT_HINT_OFFSET] == 1.0 and obs.cand_num[feat_idx, p.EVENT_HINT_OFFSET + 1] == 1.0
+    bin_info = state.facts["eventOptions"]["WELCOME_TO_WONGOS.pages.INITIAL.options.BARGAIN_BIN"]
+    assert bin_info["relic"] is None and bin_info["goldDelta"] == -100
+    assert int(obs.kind[int(obs.cand_t1[bin_idx])]) == 11  # 无公开物品时仍指向事件实体本身
+
+    # 2. SLIPPERY_BRIDGE：OVERCOME 暴露将失去的具体牌组卡牌并标 loseCard，HOLD_ON 暴露动态掉血
+    rc = initial()
+    assert rc.begin_event(ev_ids["SLIPPERY_BRIDGE"])
+    state = p.from_simulator(rc)
+    obs = p.encode(state)
+    by_opt = {a.key.args[1]: i for i, a in enumerate(state.actions) if a.key.kind == "event_option"}
+    ov_idx = by_opt["SLIPPERY_BRIDGE.pages.INITIAL.options.OVERCOME"]
+    hold_idx = by_opt["SLIPPERY_BRIDGE.pages.INITIAL.options.HOLD_ON_0"]
+    ov_info = state.facts["eventOptions"]["SLIPPERY_BRIDGE.pages.INITIAL.options.OVERCOME"]
+    assert ov_info["card"] is not None and ov_info["loseCard"] is True
+    assert int(obs.kind[int(obs.cand_t1[ov_idx])]) == 7
+    assert obs.cand_num[ov_idx, p.EVENT_HINT_OFFSET + 2] == 1.0  # t1 失去卡牌标志
+    assert state.facts["eventOptions"]["SLIPPERY_BRIDGE.pages.INITIAL.options.HOLD_ON_0"]["hpDelta"] == -3
+    assert obs.cand_num[hold_idx, p.EVENT_HINT_OFFSET + 5] < 0   # hpDelta 在 base + 5
+
+    # 3. RELIC_TRADER：同时连线获得的新遗物（cand_t1, kind=8）与失去的已有遗物（cand_t2, kind=3）
+    rc = initial()
+    for k in ("VAJRA", "ANCHOR", "BAG_OF_MARBLES"):
+        assert rc.add_relic(relic_id[k])
+    assert rc.begin_event(ev_ids["RELIC_TRADER"])
+    state = p.from_simulator(rc)
+    obs = p.encode(state)
+    top_idx = next(i for i, a in enumerate(state.actions) if a.key.args[1].endswith(".TOP"))
+    top_info = state.facts["eventOptions"]["RELIC_TRADER.pages.INITIAL.options.TOP"]
+    assert top_info["relic"].startswith("RELIC.") and top_info["loseRelic"].startswith("RELIC.")
+    assert int(obs.kind[int(obs.cand_t1[top_idx])]) == 8
+    assert int(obs.kind[int(obs.cand_t2[top_idx])]) == 3
+    assert obs.cand_num[top_idx, p.EVENT_HINT_OFFSET + 3] == 1.0
+
+    # 4. WOOD_CARVINGS：核验修正后的首屏顺序 BIRD(Peck) / SNAKE(Slither) / TORUS(ToricToughness)
+    rc = initial()
+    assert rc.begin_event(ev_ids["WOOD_CARVINGS"])
+    state = p.from_simulator(rc)
+    obs = p.encode(state)
+    ev_opts = state.facts["eventOptions"]
+    assert ev_opts["WOOD_CARVINGS.pages.INITIAL.options.BIRD"]["cardId"] == "CARD.PECK"
+    assert ev_opts["WOOD_CARVINGS.pages.INITIAL.options.SNAKE"]["enchantment"] == "ENCHANTMENT.SLITHER"
+    assert ev_opts["WOOD_CARVINGS.pages.INITIAL.options.TORUS"]["cardId"] == "CARD.TORIC_TOUGHNESS"
+    assert float(np.max(np.abs(obs.num))) <= 6.0 and float(np.max(np.abs(obs.cand_num))) <= 6.0
+
+    # 5. STONE_OF_ALL_TIME：LIFT 直接指向将被喝掉的药水槽位实体（kind=4）
+    rc = initial()
+    rc.add_potion(pot_id["FIRE_POTION"])
+    assert rc.begin_event(ev_ids["STONE_OF_ALL_TIME"])
+    state = p.from_simulator(rc)
+    obs = p.encode(state)
+    lift_idx = next(i for i, a in enumerate(state.actions) if a.key.args[1].endswith(".LIFT"))
+    lift_info = state.facts["eventOptions"]["STONE_OF_ALL_TIME.pages.INITIAL.options.LIFT"]
+    assert lift_info["potion"] == "POTION.FIRE_POTION" and lift_info["potionSlot"] == 0 and lift_info["maxHpDelta"] == 10
+    assert int(obs.kind[int(obs.cand_t1[lift_idx])]) == 4
+    assert obs.cand_num[lift_idx, p.EVENT_HINT_OFFSET + 2] == 1.0  # t1 为消耗掉的药水
+    assert obs.cand_num[lift_idx, p.EVENT_HINT_OFFSET + 6] > 0     # maxHpDelta 在 base + 6
+
+
+def test_potions_usable_and_discardable_in_and_out_of_combat():
+    """核验模型在战斗内与战斗外均具备使用药水（use_potion）和丢弃药水（discard_potion）的能力，且受事件锁约束。"""
+    cats, ev_ids = _catalog_maps()
+    pot_id = cats["POTION"]
+
+    # 1. 局外（地图界面）：ANY_TIME 药水（FRUIT_JUICE）可使用也可丢弃；COMBAT_ONLY 药水（FIRE_POTION）仅可丢弃不可使用
+    rc = initial()
+    state0 = p.from_simulator(rc)
+    neow_pick = next(i for i, a in enumerate(state0.actions) if a.key.kind == "neow_relic" and a.key.args[0] == "GOLDEN_PEARL")
+    assert p.step_simulator(rc, state0, neow_pick)
+    while rc.screen == sim.RunScreen.EVENT:
+        st = p.from_simulator(rc)
+        assert p.step_simulator(rc, st, 0)
+    assert rc.screen == sim.RunScreen.MAP
+    rc.add_potion(pot_id["FRUIT_JUICE"])  # 槽 0：战斗内外皆可用
+    rc.add_potion(pot_id["FIRE_POTION"])  # 槽 1：仅战斗中可用
+    map_state = p.from_simulator(rc)
+    map_obs = p.encode(map_state)
+    use_acts = [(i, a) for i, a in enumerate(map_state.actions) if a.key.kind == "use_potion"]
+    disc_acts = [(i, a) for i, a in enumerate(map_state.actions) if a.key.kind == "discard_potion"]
+    assert [a.key.args[:2] for _, a in use_acts] == [(0, "FRUIT_JUICE")]
+    assert sorted(a.key.args for _, a in disc_acts) == [(0, "FRUIT_JUICE"), (1, "FIRE_POTION")]
+    for idx, _ in use_acts + disc_acts:
+        assert int(map_obs.kind[int(map_obs.cand_t1[idx])]) == 4  # 均指向玩家药水槽实体
+
+    # 实际在局外喝掉 FRUIT_JUICE（最大血量 +5），并在局外丢弃槽 1 的 FIRE_POTION
+    old_max_hp = rc.max_hp
+    assert p.step_simulator(rc, map_state, use_acts[0][0])
+    assert rc.max_hp == old_max_hp + 5
+    map_state2 = p.from_simulator(rc)
+    disc_fire = next(i for i, a in enumerate(map_state2.actions) if a.key.kind == "discard_potion" and a.key.args == (1, "FIRE_POTION"))
+    assert p.step_simulator(rc, map_state2, disc_fire)
+    assert rc.potions == []
+
+    # 2. 禁止动药水的事件（STONE_OF_ALL_TIME）：原生 CanUseOrRemovePotions=false，不暴露 use_potion / discard_potion
+    rc_lock = rc.clone()
+    rc_lock.add_potion(pot_id["FRUIT_JUICE"])
+    assert rc_lock.begin_event(ev_ids["STONE_OF_ALL_TIME"])
+    lock_state = p.from_simulator(rc_lock)
+    assert not any(a.key.kind in ("use_potion", "discard_potion") for a in lock_state.actions)
+
+    # 3. 战斗内：进战斗前在局外装入 ANY_TIME 与目标型 COMBAT_ONLY 药水，进战后均可使用且均可丢弃
+    rc_c = rc.clone()
+    rc_c.add_potion(pot_id["BLOOD_POTION"])
+    rc_c.add_potion(pot_id["FIRE_POTION"])
+    move_st = p.from_simulator(rc_c)
+    move_idx = next(i for i, a in enumerate(move_st.actions) if a.key.kind == "move")
+    assert p.step_simulator(rc_c, move_st, move_idx)
+    assert rc_c.screen == sim.RunScreen.COMBAT
+    c_state = p.from_simulator(rc_c)
+    c_obs = p.encode(c_state)
+    c_use = [(i, a) for i, a in enumerate(c_state.actions) if a.key.kind == "use_potion"]
+    c_disc = [(i, a) for i, a in enumerate(c_state.actions) if a.key.kind == "discard_potion"]
+    assert any(a.key.args[:2] == (0, "BLOOD_POTION") for _, a in c_use)
+    fire_uses = [(i, a) for i, a in c_use if a.key.args[:2] == (1, "FIRE_POTION")]
+    assert fire_uses
+    for idx, _ in fire_uses:
+        assert int(c_obs.kind[int(c_obs.cand_t1[idx])]) == 24  # 战斗中玩家药水槽实体为 kind=24
+        assert int(c_obs.kind[int(c_obs.cand_t2[idx])]) == 22  # 指向目标敌人实体 kind=22
+    assert sorted(a.key.args for _, a in c_disc) == [(0, "BLOOD_POTION"), (1, "FIRE_POTION")]
+

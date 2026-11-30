@@ -125,6 +125,41 @@ def _args_text(args) -> str:
     return ", ".join(out)
 
 
+def _event_hint_text(opt: dict | None) -> str:
+    """把 PublicState.facts['eventOptions'] 里的公开物品与金血数值格式化成人类可读提示。"""
+    if not opt:
+        return ""
+    parts = []
+    if opt.get("loseRelic"):
+        parts.append(f"失去遗物 {name(opt['loseRelic'])}")
+    if opt.get("relic"):
+        parts.append(f"遗物 {name(opt['relic'])}")
+    if opt.get("card") is not None:
+        verb = "失去卡牌" if opt.get("loseCard") else "卡牌"
+        parts.append(f"{verb} {card_line(opt['card'])}")
+    elif opt.get("cardId"):
+        verb = "消耗卡牌" if opt.get("loseCard") else "卡牌"
+        parts.append(f"{verb} {name(opt['cardId'])}")
+    if opt.get("potion"):
+        verb = "失去药水" if opt.get("losePotion") else "药水"
+        slot_s = f"[槽{opt['potionSlot']}]" if opt.get("potionSlot") is not None else ""
+        parts.append(f"{verb}{slot_s} {name(opt['potion'])}")
+    if opt.get("enchantment"):
+        parts.append(f"附魔 {name(opt['enchantment'])}")
+    if opt.get("characterPool"):
+        parts.append(f"职业池 {name(opt['characterPool'])}")
+    if opt.get("goldDelta"):
+        g = opt["goldDelta"]
+        parts.append(f"金币 {g:+d}")
+    if opt.get("hpDelta"):
+        h = opt["hpDelta"]
+        parts.append(f"HP {h:+d}")
+    if opt.get("maxHpDelta"):
+        m = opt["maxHpDelta"]
+        parts.append(f"最大HP {m:+d}")
+    return "，".join(parts)
+
+
 def action_label(key, facts) -> str:
     """Readable Chinese label for one semantic ActionKey."""
     k, a = key.kind, key.args
@@ -148,7 +183,14 @@ def action_label(key, facts) -> str:
     if k == "take_potion":
         return f"领取药水 {name(a[0])}"
     if k in ("take_relic_reward", "take_treasure_relic", "neow_relic", "select_relic"):
-        return {"neow_relic": "Neow：选遗物 ", "select_relic": "选遗物 "}.get(k, "领取遗物 ") + name(a[0])
+        prefix = {"neow_relic": "先古：选遗物 ", "select_relic": "选遗物 "}.get(k, "领取遗物 ")
+        if k == "neow_relic":
+            page = facts.get("eventPage") or ""
+            ancient = page.split(".", 1)[0] if "." in page else "NEOW"
+            prefix = f"{name(ancient)}：选遗物 "
+            hint = _event_hint_text((facts.get("eventOptions") or {}).get("RELIC." + a[0]))
+            return prefix + name(a[0]) + (f"（{hint}）" if hint else "")
+        return prefix + name(a[0])
     if k == "take_special_card":
         return f"领取卡牌 {name(a[0])}{_plus(a[1])}"
     if k in ("take_card", "select_card", "deselect_card"):
@@ -167,7 +209,8 @@ def action_label(key, facts) -> str:
     if k == "rest":
         return _REST.get(a[0], a[0])
     if k == "event_option":
-        return f"事件选项 {a[1]}"
+        hint = _event_hint_text((facts.get("eventOptions") or {}).get(a[1]))
+        return f"事件选项 {a[1]}" + (f"（{hint}）" if hint else "")
     if k == "event_proceed":
         return "继续（离开事件）"
     if k == "reveal_cell":

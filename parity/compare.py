@@ -267,6 +267,11 @@ def compare_decision(frame: dict, rc, sim, catalog, *, observation_schema="subse
                     for card in state.facts["cards"]:
                         card.update(displayDamage=None, displayBlock=None, displayDamageVs=None, previewUnsupported=False)
                 result["uncovered_state"].append("pre-A1 capture: card display values not exported by this host build")
+            if (legacy_capture and "native" in states and native.screen in ("event", "neow")
+                    and not (frame.get("decision") or {}).get("hasOptionHints")):
+                for src_name, state in states.items():
+                    state.facts["eventOptions"] = public_obs._resolve_event_options({}, state.actions, src_name)
+                result["uncovered_state"].append("pre-eventOptions capture: dynamic event option hints not exported by this host build")
             if len(states) == 2:
                 result["model_state_diff"] = public_obs.differences(states["simulator"], states["native"])
                 result["model_input_diff"] = {}

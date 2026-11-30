@@ -233,6 +233,7 @@ def project_native(frame: dict) -> Projection:
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _CATALOG_CACHE: dict = {}
+_DEFAULT_CATALOG: "SimulatorCatalog | None" = None
 
 
 @dataclass(frozen=True)
@@ -242,9 +243,14 @@ class SimulatorCatalog:
 
     @classmethod
     def from_repo(cls, root: str | Path | None = None) -> "SimulatorCatalog":
-        """Parsed once per (root, file versions): it used to be rebuilt on every
-        decision (~2 ms). Stat keys keep a regenerated table from being stale."""
-        root = Path(root) if root is not None else _REPO_ROOT
+        """进程内默认目录只解析一次并常驻内存，避免每个决策在 WSL2 /mnt/c 上做 4 次硬盘 stat() 系统调用；
+        仅当测试显式传入自定义 root 时才按文件修改时间检查缓存。"""
+        global _DEFAULT_CATALOG
+        if root is None:
+            if _DEFAULT_CATALOG is None:
+                _DEFAULT_CATALOG = cls._parse(_REPO_ROOT)
+            return _DEFAULT_CATALOG
+        root = Path(root)
         files = (root / "sim/include/sts2/cards_generated.inc", root / "train/spire_rl/public_catalog.json")
         key = (str(root),) + tuple(p.stat().st_mtime_ns if p.exists() else None for p in files)
         cached = _CATALOG_CACHE.get(key)
@@ -283,8 +289,10 @@ class SimulatorCatalog:
             raise UnsupportedSemanticState(f"unknown simulator card ID {ident}") from exc
 
 
-def project_simulator(rc, sim, catalog: SimulatorCatalog | None = None) -> Projection:
-    """Project current public simulator data; never read draw order or RNG state."""
+def project_simulator(rc, sim, catalog: SimulatorCatalog | None = None,
+                      public_model: dict | None = None) -> Projection:
+    """Project current public simulator data; never read draw order or RNG state.
+    ``public_model`` 可传入外层已导出的 ``sim.public_model_state(rc)``，避免选牌时重复导出整局状态。"""
     catalog = catalog or SimulatorCatalog.from_repo()
     from .action_contract import simulator_screen, simulator_extra_key, simulator_choice_keys
     screen = simulator_screen(rc, sim)
@@ -365,7 +373,7 @@ def project_simulator(rc, sim, catalog: SimulatorCatalog | None = None) -> Proje
                       block=int(bc.player_block), energy=int(bc.energy), turn=int(bc.turn),
                       hand=tuple(sorted(hands.values())), enemies=tuple(sorted(enemies.values())),
                       pile_counts=(int(bc.draw_count), int(bc.discard_count), int(bc.exhaust_count)))
-        choice_keys = simulator_choice_keys(rc, sim) if int(bc.pending_info[0]) else {}
+        choice_keys = simulator_choice_keys(rc, sim, public_model) if int(bc.pending_info[0]) else {}
         for i, raw in enumerate(legal):
             a = tuple(map(int, raw))
             if a[0] == int(sim.ActionType.END_TURN):
@@ -410,12 +418,15 @@ def project_simulator(rc, sim, catalog: SimulatorCatalog | None = None) -> Proje
                 # Potion action.target is an unused zero for self/AOE potions.
                 # Only the public candidate target entity establishes targeting.
                 targets = enemies if int(obs["cand_target2"][i]) >= 0 else {}
-                key = simulator_extra_key(rc, sim, catalog, a, targets)
+                key = simulator_extra_key(rc, sim, catalog, a, targets, choice_keys=choice_keys)
             actions.append(BoundAction(key, a))
     else:
         nodes = {int(n[0]): (int(n[2]), int(n[3])) for n in rc.map_nodes()} if screen == "map" else {}
         if screen == "map":
             public["available_map_nodes"] = tuple(sorted(nodes[int(i)] for i in rc.available_map_nodes()))
+        # 在循环外一次性算好候选卡牌指纹（原来在循环内对每张可选牌各调一次 public_model_state，35 张牌会重复导出 35 遍）
+        choice_keys = (simulator_choice_keys(rc, sim, public_model)
+                       if screen in ("card_reward", "card_selection") else None)
         for raw in rc.legal_actions():
             a = tuple(map(int, raw))
             if screen == "map" and a[0] == int(sim.RunActionType.MOVE):
@@ -431,7 +442,7 @@ def project_simulator(rc, sim, catalog: SimulatorCatalog | None = None) -> Proje
                     raise UnsupportedSemanticState("simulator Neow option lacks offered relic ID")
                 key = ActionKey("neow_relic", (str(sim.relic_info(relics[a[1]])[0]),))
             else:
-                key = simulator_extra_key(rc, sim, catalog, a)
+                key = simulator_extra_key(rc, sim, catalog, a, choice_keys=choice_keys)
             actions.append(BoundAction(key, a))
     projection = Projection("simulator", screen, public, tuple(actions))
     projection.by_key()

@@ -1,16 +1,14 @@
-"""Full-run PPO from scratch (docs/plan.md 4, 6.2).
+"""整局从零纯 PPO 训练入口（见 docs/plan.md 与训练手册 docs/runbook.md）。
 
-    python -m spire_rl.ppo --run runs/a100-1 --hours 8              # train (resumes if the run exists)
-    python -m spire_rl.ppo --run runs/bench --bench                  # decisions/s and update speed
+    python -m spire_rl.ppo --run runs/5090-medium --size medium --machine 5090 --hours 11.5
+    python -m spire_rl.ppo --run runs/bench --size medium --machine 5090 --bench
 
-Synchronous PPO: ``workers`` x ``games`` simulator games step in lockstep; the trainer runs the
-policy for all of them on the GPU, collects ``--samples`` decisions, computes GAE and updates
-``--epochs`` times in minibatches (gradient accumulation over ``--micro``). The EMA copy of the
-weights is kept for evaluation and saved next to the latest checkpoint; only those two files are
-kept. ``--hours`` stops cleanly after the update that crosses the budget; SIGINT / SIGTERM stop
-after the current update. ``--practice`` is the share of games playing single practice fights;
-``--value-hidden`` lets the value (never the policy) see the draw order. Evaluate with
-``python -m spire_rl.evaluate``.
+核心流程（同步 PPO）：
+1. ``workers`` 个子进程 × 每个进程 ``games`` 局模拟器同步推进；主进程在 GPU 上集中做策略推理。
+2. 采满约 ``--samples`` 个决策后，按两层时间尺度（局内每步 + 局外按层半马尔可夫 GAE）计算优势与回报目标。
+3. 对整批样本训练 ``--epochs`` 遍，每次优化器更新使用 ``--minibatch`` 行（内部按序列长度分桶切成 ``--micro`` 小块做梯度累积，切块大小不影响总梯度）。
+4. 在 CPU 内存中维护一份按更新步数平滑的 EMA 权重（``ema.pt``）专供评估，不受机器快慢或休眠影响。
+5. ``--hours`` 到点或收到 Ctrl-C / SIGTERM 时，会在当前这次更新完整结束后安全存盘退出；同一目录原样再跑即自动续训。
 """
 from __future__ import annotations
 
@@ -19,39 +17,70 @@ import json
 import math
 import os
 import signal
+import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
+
+# 必须在 import torch 之前设置：开启 CUDA 可扩展虚拟显存段（Linux 与 WSL2 均支持），
+# 让 PyTorch 能动态拼接不同长度小批释放出的显存块，避免产生十多 GB 的缓存池碎片。
+if sys.platform == "linux":
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import torch
 
 from . import net as N
-from .rollout import HIDDEN_CARDS, Pool, unpack
+from .rollout import HIDDEN_CARDS, Pool, pack, unpack
+
+PAD_ALIGN = 16  # GPU 上把序列长度向上对齐到 16 的倍数，既消除分配器碎片，又满足高效注意力内核对齐要求
 
 
 def _cpus() -> int:
-    """CPUs this process may use (affinity, not the host count where available)."""
+    """检测当前进程真正可用的 CPU 核数。
+    同时检查进程亲和性与 Linux Docker/K8s 容器的 cgroup 配额，防止在租用的云端 A100 容器里误读宿主机 128 核而开爆进程。"""
     try:
-        return len(os.sched_getaffinity(0))
+        count = len(os.sched_getaffinity(0))
     except AttributeError:
-        return os.cpu_count() or 4
+        count = os.cpu_count() or 4
+    try:  # cgroup v2
+        raw = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if len(raw) >= 2 and raw[0] != "max":
+            quota, period = int(raw[0]), int(raw[1])
+            if quota > 0 and period > 0:
+                count = min(count, max(1, math.ceil(quota / period)))
+    except (OSError, ValueError):
+        pass
+    try:  # cgroup v1
+        quota = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text().strip())
+        period = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text().strip())
+        if quota > 0 and period > 0:
+            count = min(count, max(1, math.ceil(quota / period)))
+    except (OSError, ValueError):
+        pass
+    return max(1, count)
 
 
-# Presets (docs/runbook.md). ``--size`` fixes the network and its learning rate (scaled as
-# 3e-5 x 768 / width); ``--machine`` sets only speed / memory knobs, which never change the
-# gradient of an update. Any flag given explicitly overrides the preset.
+# --------------------------------------------------------------------------- 预设配置（docs/runbook.md）
+# --size 决定网络结构与学习率（按宽度反比缩放：3e-5 * 768 / 宽度），同一个训练目录 (--run) 中途不能改。
+# 当前主力规格为 medium（69M）：兼顾策略容量与 3 天 A100 内可完成的更新次数（约 3,000+ 次）；large（218M）保留备查。
 SIZES = {
-    "large":  dict(dim=768, ctx_layers=12, combat_layers=12, heads=12, lr=3e-5),    # 218M (runs 1-3)
-    "medium": dict(dim=512, ctx_layers=8, combat_layers=8, heads=8, lr=4.5e-5),     # 69M
-    "small":  dict(dim=384, ctx_layers=6, combat_layers=6, heads=6, lr=6e-5),       # 32M
-    "tiny":   dict(dim=256, ctx_layers=4, combat_layers=4, heads=4, lr=9e-5),       # 11M
+    "large":  dict(dim=768, ctx_layers=12, combat_layers=12, heads=12, lr=3e-5),    # 218.1M（保留大网络配置）
+    "medium": dict(dim=512, ctx_layers=8,  combat_layers=8,  heads=8,  lr=4.5e-5),  #  69.4M（当前主力推荐）
+    "small":  dict(dim=384, ctx_layers=6,  combat_layers=6,  heads=6,  lr=6e-5),    #  31.8M（轻量快速对照）
+    "tiny":   dict(dim=256, ctx_layers=4,  combat_layers=4,  heads=4,  lr=9e-5),    #  11.4M（冒烟/极速测试）
 }
+
+# --machine 只调采样并发度与单次进显卡的分块上限，中途换机器（如从 5090 拷到 L4 续跑）可直接切换：
+# - 5090：24 GB 笔记本 5090 + WSL2 8 线程；micro=128 + micro_tokens=16000 配合对齐与显存上限保护，安全不溢出。
+# - l4：Colab 24 GB L4（通常配 12 vCPU）；自动用 min(12, CPU-2) 个采样进程，显存分块与 24 GB 5090 一致。
+# - a100：保留给 40/80 GB A100 备查。
 MACHINES = {
-    # laptop RTX 5090, 24 GB, 8 CPU threads (DEVLOG 57): micro 256 spilled to system memory
-    "5090": dict(workers=6, games=16, micro=128, micro_tokens=16000, infer_batch=512),
-    # A100 40 or 80 GB: same rows per chunk as run 1, a token cap that fits 40 GB
-    "a100": dict(workers=max(1, _cpus() - 2), games=32, micro=256, micro_tokens=32000, infer_batch=512),
+    "5090": dict(workers=6, games=16, micro=128, micro_tokens=16000, infer_batch=256, infer_tokens=32000),
+    "l4":   dict(workers=min(12, max(1, _cpus() - 2)), games=16, micro=128, micro_tokens=16000,
+                 infer_batch=256, infer_tokens=32000),
+    "a100": dict(workers=min(16, max(1, _cpus() - 2)), games=16, micro=256, micro_tokens=24000,
+                 infer_batch=512, infer_tokens=48000),
 }
 
 
@@ -61,59 +90,63 @@ def parse(argv=None):
     pre.add_argument("--machine", choices=sorted(MACHINES))
     known, _ = pre.parse_known_args(argv)
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("--size", choices=sorted(SIZES), help="network preset: " + ", ".join(
-        f"{k} (width {v['dim']}, {v['ctx_layers']}+{v['combat_layers']} layers, lr {v['lr']:g})" for k, v in SIZES.items()))
-    a.add_argument("--machine", choices=sorted(MACHINES), help="speed/memory preset for the GPU machine")
-    a.add_argument("--run", required=True, type=Path, help="run directory (checkpoints, log)")
-    a.add_argument("--hours", type=float, default=0.0, help="stop after this much wall time (0 = no limit)")
-    a.add_argument("--max-updates", type=int, default=0)
+    a.add_argument("--size", choices=sorted(SIZES), help="网络规格预设: " + ", ".join(
+        f"{k} (宽 {v['dim']}, {v['ctx_layers']}+{v['combat_layers']} 层, lr {v['lr']:g})" for k, v in SIZES.items()))
+    a.add_argument("--machine", choices=sorted(MACHINES), help="机器速度/显存预设 (5090 / l4 / a100)")
+    a.add_argument("--run", required=True, type=Path, help="训练输出目录（存检查点、log.jsonl、sessions.jsonl）")
+    a.add_argument("--hours", type=float, default=0.0, help="本次运行满多少小时后在当前更新末尾存盘退出（0=不限）")
+    a.add_argument("--max-updates", type=int, default=0, help="累计达到多少次更新后退出（0=不限）")
     a.add_argument("--ascension", type=int, default=10)
-    a.add_argument("--workers", type=int, default=max(1, _cpus() - 2))
-    a.add_argument("--games", type=int, default=32, help="games per worker")
+    a.add_argument("--workers", type=int, default=min(16, max(1, _cpus() - 2)), help="并行模拟器子进程数")
+    a.add_argument("--games", type=int, default=32, help="每个子进程同时推进的对局数")
     a.add_argument("--seed", type=int, default=1)
-    # network (plan 6.2: 768 wide, 12 + 12 layers, 217M)
+    # 网络结构（不传 --size 时保持历史默认 large）
     a.add_argument("--dim", type=int, default=768)
     a.add_argument("--ctx-layers", type=int, default=12)
     a.add_argument("--combat-layers", type=int, default=12)
     a.add_argument("--heads", type=int, default=12)
-    # PPO (plan 6.2)
-    a.add_argument("--samples", type=int, default=65536, help="decisions per update")
-    a.add_argument("--epochs", type=int, default=2)
-    a.add_argument("--minibatch", type=int, default=4096)
-    a.add_argument("--micro", type=int, default=256, help="rows per forward/backward (gradient accumulation)")
-    a.add_argument("--infer-batch", type=int, default=512, help="rows per inference forward while sampling")
+    # PPO 超参数
+    a.add_argument("--samples", type=int, default=65536, help="每次策略更新收集的决策样本数")
+    a.add_argument("--epochs", type=int, default=2, help="每批样本重复训练几遍")
+    a.add_argument("--minibatch", type=int, default=4096, help="每次优化器 step 的样本行数")
+    a.add_argument("--micro", type=int, default=256, help="单次前向/反向送入 GPU 的最大行数（梯度累积）")
+    a.add_argument("--infer-batch", type=int, default=512, help="采样推理时单次送入 GPU 的最大行数")
+    a.add_argument("--infer-tokens", type=int, default=0, help="采样推理时单块的行数×序列宽度上限（0=不限）")
     a.add_argument("--no-sort-micro", dest="sort_micro", action="store_false",
-                   help="do not group rows of similar size into micro-batches (same gradient either way)")
+                   help="关闭按序列长度分桶排序（梯度完全等价，默认开启以省显存和补齐开销）")
     a.add_argument("--micro-tokens", type=int, default=0,
-                   help="also cap rows x padded entities per micro-batch (0 = rows only); bounds GPU memory")
-    a.add_argument("--bench-micro", default="", help="--bench: comma-separated --micro sizes to time, e.g. 32,64,128,256")
+                   help="训练时单块的行数×(实体+候选)宽度上限（0=只限行数）；后期大牌组或水晶球时自动缩小块行数防 OOM")
+    a.add_argument("--max-vram-frac", type=float, default=0.92,
+                   help="单进程允许占用的物理显存比例上限（默认 0.92）：强迫 PyTorch 触顶时清缓存，防止 Windows/WSL2 偷偷溢出到系统内存")
+    a.add_argument("--bench-micro", default="", help="--bench 测速时顺带对比的 micro 列表，如 64,128,256")
     a.add_argument("--lr", type=float, default=3e-5)
-    a.add_argument("--warmup-steps", type=int, default=100,
-                   help="optimizer steps of linear LR warm-up (DEVLOG 49; was 20 updates, a whole slow run)")
+    a.add_argument("--warmup-steps", type=int, default=100, help="前多少个优化器步做线性学习率预热（约 3 次更新）")
     a.add_argument("--clip", type=float, default=0.2)
-    a.add_argument("--target-kl", type=float, default=0.03, help="stop the epoch loop past this KL")
+    a.add_argument("--target-kl", type=float, default=0.03, help="minibatch 的近似 KL 超过该阈值时提前结束本次更新")
     a.add_argument("--credit", choices=("two-level", "flat"), default="two-level",
-                   help="two-level: combat GAE within each fight + macro GAE between out-of-combat decisions, "
-                        "discount per floor (DEVLOG 52); flat: one GAE per decision with --gamma / --lam (runs 1-2)")
-    a.add_argument("--gamma-floor", type=float, default=0.99, help="two-level: discount per floor climbed")
-    a.add_argument("--lam-combat", type=float, default=0.95, help="two-level: GAE lambda per decision inside a fight")
-    a.add_argument("--lam-macro", type=float, default=0.9, help="two-level: GAE lambda per floor between macro decisions")
-    a.add_argument("--gamma", type=float, default=0.999, help="flat: discount per decision")
-    a.add_argument("--lam", type=float, default=0.95, help="flat: GAE lambda per decision")
+                   help="two-level：局内每步 GAE + 局外跨层半马尔可夫 GAE，按爬楼层数打折；flat：旧版每步固定折扣")
+    a.add_argument("--gamma-floor", type=float, default=0.99, help="two-level 模式下每爬一层的折扣因子")
+    a.add_argument("--lam-combat", type=float, default=0.95, help="two-level 模式下单场战斗内每步 GAE lambda")
+    a.add_argument("--lam-macro", type=float, default=0.9, help="two-level 模式下局外决策之间每层的 GAE lambda")
+    a.add_argument("--gamma", type=float, default=0.999, help="flat 模式下每步折扣")
+    a.add_argument("--lam", type=float, default=0.95, help="flat 模式下每步 GAE lambda")
     a.add_argument("--vf-coef", type=float, default=0.5)
     a.add_argument("--no-value-norm", dest="value_norm", action="store_false",
-                   help="train the value on raw returns (before DEVLOG 51) instead of normalized ones")
+                   help="关闭价值目标归一化（默认开启并带 PopArt 输出层平滑缩放）")
     a.add_argument("--ent-start", type=float, default=0.01)
     a.add_argument("--ent-end", type=float, default=0.001)
-    a.add_argument("--ent-updates", type=int, default=3000, help="updates over which entropy decays")
+    a.add_argument("--ent-updates", type=int, default=3000, help="熵正则系数从 ent-start 线性衰减到 ent-end 的更新次数")
     a.add_argument("--grad-clip", type=float, default=1.0)
-    a.add_argument("--ema-hours", type=float, default=2.0, help="EMA averaging time constant")
-    a.add_argument("--save-minutes", type=float, default=30.0)
-    a.add_argument("--reward", type=json.loads, default={}, help='reward weight overrides, e.g. \'{"floor": 0.02}\'')
-    a.add_argument("--practice", type=float, default=0.4, help="share of games playing practice fights")
-    a.add_argument("--value-hidden", action="store_true", help="value also sees the draw order (training only)")
+    a.add_argument("--ema-updates", type=float, default=50.0,
+                   help="EMA 评估权重的指数平均窗口（按更新次数计，默认 50 次≈330 万决策，与机器快慢无关）")
+    a.add_argument("--ema-hours", type=float, default=None,
+                   help="已废弃的旧参数（保留仅防旧命令报错；EMA 现统一按 --ema-updates 步数衰减）")
+    a.add_argument("--save-minutes", type=float, default=30.0, help="每隔多少分钟存盘一次检查点")
+    a.add_argument("--reward", type=json.loads, default={}, help='覆盖单项奖励权重，如 \'{"floor": 0.02}\'')
+    a.add_argument("--practice", type=float, default=0.4, help="只打单场练习战的环境占比")
+    a.add_argument("--value-hidden", action="store_true", help="允许价值头在训练时查看抽牌堆顶真实顺序（策略头绝不可见）")
     a.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    a.add_argument("--bench", action="store_true", help="measure sampling and update speed, then exit")
+    a.add_argument("--bench", action="store_true", help="只测采样与更新速度（含后期大牌组显存压力测试），不写检查点")
     if known.size:
         a.set_defaults(**SIZES[known.size])
     if known.machine:
@@ -133,46 +166,69 @@ def _allowed_tensor(rows, width):
 
 
 def minibatches(order, size):
-    """Equal minibatches of at least ``size`` rows (when there are that many). A leftover sliver
-    must not become its own optimizer step: run 1 had a 32-row minibatch whose noisy KL ended
-    updates early (DEVLOG 39)."""
+    """将样本下标均分成若干个不少于 size 行的 minibatch，避免末尾剩几十行产生高噪声 KL 误触发早停。"""
     return np.array_split(order, max(1, len(order) // size))
 
 
+def entity_lengths(packed) -> np.ndarray:
+    """提取每条压缩观察的 [局外实体数 M, 战斗实体数 K, 候选动作数 C]，形状 [N, 3]。"""
+    return np.array([(d["n_ctx"], len(d["kind"]) - d["n_ctx"], len(d["cand_type"])) for d in packed],
+                    np.int64).reshape(-1, 3)
+
+
 def microbatches(minibatch, size, lengths=None, tokens=0):
-    """Near-equal forward/backward chunks of at most ``size`` rows. With ``lengths`` (entities per
-    row: run context, combat) the rows are sorted first, so a chunk is padded to rows of similar
-    size instead of to the longest of a random 256 (about 40% wasted work, DEVLOG 47). ``tokens``
-    > 0 also caps rows x padded entities per chunk, so activation memory stays bounded as decks
-    grow (long rows get smaller chunks). The loss of each chunk is weighted by its share of the
-    minibatch, so the summed gradient is unchanged either way."""
-    if lengths is None:
-        return np.array_split(minibatch, math.ceil(len(minibatch) / size))
-    minibatch = minibatch[np.lexsort((lengths[minibatch, 1], lengths[minibatch, 0]))]
+    """把一个 minibatch 切成若干个送进显卡的小块（每块最多 size 行）。
+    - 若传入 [N, 3] 长度（局外 M、战斗 K、候选 C）：
+      1) 先将局外决策（K=0）与战斗决策分开，战斗内按 K // 16 分桶、桶内按 M 排序，
+         避免只有 1 个 summary token 的局外样本跟着跑 50 token 的战斗解码器；
+      2) tokens > 0 时，同时限制 行数 × (对齐后 M + 对齐后 K + 候选数 C) <= tokens，
+         遇到后期大牌组或水晶球（200+ 个候选动作）时自动减半/缩小块行数，防止显存突刺。
+    - 兼容旧单测传入 [N, 2] 形状的数组。
+    每块损失乘以 len(idx) / len(mb)，累加后的梯度与切块方式完全无关。"""
+    if lengths is None or len(minibatch) <= 1:
+        return np.array_split(minibatch, max(1, math.ceil(len(minibatch) / max(1, size))))
+    if lengths.shape[1] == 2:  # 兼容旧测试的二列输入
+        minibatch = minibatch[np.lexsort((lengths[minibatch, 1], lengths[minibatch, 0]))]
+        if tokens <= 0:
+            return np.array_split(minibatch, math.ceil(len(minibatch) / size))
+        chunks, start, ctx_max, cmb_max = [], 0, 0, 0
+        for i, row in enumerate(minibatch):
+            c, k = max(ctx_max, int(lengths[row, 0])), max(cmb_max, int(lengths[row, 1]))
+            if i > start and ((i - start + 1) * (c + k + 1) > tokens or i - start >= size):
+                chunks.append(minibatch[start:i])
+                start, c, k = i, int(lengths[row, 0]), int(lengths[row, 1])
+            ctx_max, cmb_max = c, k
+        chunks.append(minibatch[start:])
+        return chunks
+
+    sub = lengths[minibatch]
+    in_cmb = (sub[:, 1] > 0).astype(np.int64)
+    cmb_bucket = sub[:, 1] // PAD_ALIGN
+    # 排序优先级：是否战斗 -> 战斗长度分桶 -> 局外长度 -> 候选动作数
+    minibatch = minibatch[np.lexsort((sub[:, 2], sub[:, 0], cmb_bucket, in_cmb))]
     if tokens <= 0:
         return np.array_split(minibatch, math.ceil(len(minibatch) / size))
-    chunks, start, ctx_max, cmb_max = [], 0, 0, 0
+    chunks, start, ctx_max, cmb_max, cand_max = [], 0, 0, 0, 0
     for i, row in enumerate(minibatch):
-        c, k = max(ctx_max, int(lengths[row, 0])), max(cmb_max, int(lengths[row, 1]))
-        if i > start and ((i - start + 1) * (c + k + 1) > tokens or i - start >= size):
+        c = max(ctx_max, int(lengths[row, 0]))
+        k = max(cmb_max, int(lengths[row, 1]))
+        q = max(cand_max, int(lengths[row, 2]))
+        m_pad = N._align_up(max(1, c), PAD_ALIGN)
+        k_pad = 8 if k == 0 else N._align_up(k + 1, PAD_ALIGN)
+        width = m_pad + k_pad + q
+        if i > start and ((i - start + 1) * width > tokens or i - start >= size):
             chunks.append(minibatch[start:i])
-            start, c, k = i, int(lengths[row, 0]), int(lengths[row, 1])
-        ctx_max, cmb_max = c, k
+            start = i
+            c, k, q = int(lengths[row, 0]), int(lengths[row, 1]), int(lengths[row, 2])
+        ctx_max, cmb_max, cand_max = c, k, q
     chunks.append(minibatch[start:])
     return chunks
 
 
-def entity_lengths(packed) -> np.ndarray:
-    """[N, 2] run-context and combat entity counts of packed inputs (the collate padding sizes)."""
-    return np.array([(d["n_ctx"], len(d["kind"]) - d["n_ctx"]) for d in packed], np.int64).reshape(-1, 2)
-
-
 class ValueNorm:
-    """Running mean / std of the value targets (DEVLOG 51). The network's value output is in these
-    normalized units; everything outside the loss (GAE, practice settlement, logs) sees real reward
-    units through ``denormalize``. Rewards are tiny (return std ~0.03), so without this the value
-    loss gave the shared trunk about 1/50 of the policy's gradient. Debiased EMA over updates;
-    before the first update it is the identity."""
+    """价值目标的去偏滑动均值与标准差归一化（DEVLOG 51）。
+    原始回报标准差只有约 0.03，若不归一化，价值头给共享主干的梯度只有策略头的千分之一；
+    归一化后网络内部预测标准单位，对外（GAE、练习战胜利自举、日志）一律经 denormalize 还原成真实奖励单位。"""
 
     def __init__(self, beta: float = 0.9, min_std: float = 1e-4):
         self.beta, self.min_std = beta, min_std
@@ -210,21 +266,11 @@ class ValueNorm:
 
 def two_level_gae(rew, done, val, combat, floor, fight, last_val, last_combat, last_floor, last_fight,
                   gamma_floor=0.99, lam_combat=0.95, lam_macro=0.9):
-    """Advantages with two time scales (DEVLOG 52). Arrays are [T, n] (time x game slot); ``rew[t]``
-    is the reward after decision t, ``done[t]`` that the game ended after it; ``last_*`` describe
-    the decision after the last row (truncation, bootstrapped with ``last_val``).
-
-    Time is game progress: a step from floor f to floor f' is discounted by gamma_floor ** (f' - f);
-    clicks on the same floor are not discounted (a per-decision discount made value depend on how
-    many decisions a turn took).
-
-    * Combat decisions: GAE with ``lam_combat`` per decision, only inside the same fight; the last
-      decision of a fight bootstraps with the value of the state after it (as practice wins do).
-    * Out-of-combat (macro) decisions: semi-MDP GAE over macro decisions only. Everything between
-      two macro decisions (whole fights included) is one transition: its rewards go to the earlier
-      macro decision; lambda decays ``lam_macro`` per floor, not per click.
-
-    Returns (advantage, value target, Monte-Carlo return with the same discount)."""
+    """两层时间尺度的广义优势估计（DEVLOG 52）：
+    1. 折扣只按爬楼层数计算：从 f 层到 f' 层乘 gamma_floor ** (f' - f)，同一层里点多少次牌都不打折。
+    2. 战斗内决策：只在同一场战斗内部按每步 lam_combat 传递，战斗最后一步用战后状态的价值收尾。
+    3. 局外决策（选牌、选路、商店、事件）：跳过中间整场战斗的操作步数，直接把整场战斗的总收益归给前一个局外决策，
+       并按层数衰减 lam_macro，防止选牌功劳被一场 45 步的战斗稀释殆尽。"""
     T, n = rew.shape
     adv = np.zeros((T, n), np.float32)
     mc = np.zeros((T, n), np.float32)
@@ -241,12 +287,9 @@ def two_level_gae(rew, done, val, combat, floor, fight, last_val, last_combat, l
         steps = np.where(nonterm, np.maximum(nf - floor[t], 0), 0)
         disc = gamma_floor ** steps
         r, v = rew[t].astype(np.float64), val[t].astype(np.float64)
-        # combat chain: continues only to the next decision of the same fight
         same_fight = nonterm & combat[t] & nc & (fight[t] == nfi) & (not last)
         delta_c = r + nonterm * disc * nv - v
         gae_c = delta_c + same_fight * lam_combat * disc * gae_c
-        # macro chain: Y = rewards up to the next macro decision + its discounted value,
-        # Z = its discounted, lambda-weighted advantage
         if last:
             y_t = r + nonterm * disc * nv
             z_t = np.zeros(n)
@@ -263,8 +306,7 @@ def two_level_gae(rew, done, val, combat, floor, fight, last_val, last_combat, l
 
 
 def normalize_by_group(adv, groups):
-    """Standardize advantages separately per decision level, so out-of-combat decisions (about a
-    third of the samples, a different scale) are not drowned by combat ones."""
+    """将战斗决策和局外决策分别标准化到均值为 0、标准差为 1，防止某一方因样本占比或数值幅度盖过另一方。"""
     out = np.empty_like(adv, dtype=np.float32)
     for g in np.unique(groups):
         m = groups == g
@@ -274,7 +316,7 @@ def normalize_by_group(adv, groups):
 
 
 def explained_variance(target, prediction) -> float:
-    """1 = the value predicts the target exactly, 0 = no better than its mean, < 0 = worse."""
+    """价值解释方差：1 代表完美预测，0 代表不比猜常数均值更好，< 0 代表预测反了或噪声比信号大。"""
     variance = float(np.var(target))
     return float(1 - np.var(target - prediction) / variance) if variance > 0 else 0.0
 
@@ -288,7 +330,7 @@ def encounter_name(encounter) -> str:
 
 
 def run_metrics(finished) -> dict:
-    """Where full games ended: death floors and rooms, elite / boss entries and wins."""
+    """汇总本轮已结束整局的死亡楼层、房间类型、精英/Boss 进场与胜场统计。"""
     lost = [f for f in finished if not f["won"]]
     fights = {k: {"entered": sum(f["fought"][k] for f in finished)} for k in ("normal", "elite", "boss")}
     fights["elite"]["won"] = sum(f["elites"] for f in finished)
@@ -305,30 +347,72 @@ def error_line(f) -> str:
             f'room={f["death_room"]} decisions={f["decisions"]}]')
 
 
+def _make_late_game_stress_obs(packed_sample: dict, target_ctx: int = 192,
+                               target_cmb: int = 64, target_cand: int = 64) -> dict:
+    """用一条真实观察构造第三幕大牌组/水晶球级别的压力测试样本（约 256 个实体 + 64 个候选动作），
+    供 --bench 提前检验后期高负载下会不会爆显存。"""
+    o = unpack(packed_sample)
+    ctx_idx = np.resize(np.arange(max(1, o.n_ctx)), target_ctx)
+    if len(o.kind) > o.n_ctx:
+        cmb_src = np.arange(o.n_ctx, len(o.kind))
+        cmb_idx = np.resize(cmb_src, target_cmb)
+        kind = np.concatenate([o.kind[ctx_idx], o.kind[cmb_idx]])
+        ids = np.concatenate([o.id[ctx_idx], o.id[cmb_idx]])
+        num = np.concatenate([o.num[ctx_idx], o.num[cmb_idx]], axis=0)
+    else:
+        # 原本是局外样本时，用合法的手牌类型（kind=16, id=1）填充战斗槽做纯显存压力测试
+        kind = np.concatenate([o.kind[ctx_idx], np.full(target_cmb, 16, np.int64)])
+        ids = np.concatenate([o.id[ctx_idx], np.ones(target_cmb, np.int64)])
+        num = np.concatenate([o.num[ctx_idx], np.zeros((target_cmb, o.num.shape[1]), np.float32)], axis=0)
+    c_idx = np.resize(np.arange(len(o.cand_type)), target_cand)
+    t1 = np.where(o.cand_t1[c_idx] < o.n_ctx, o.cand_t1[c_idx], -1)
+    t2 = np.where(o.cand_t2[c_idx] < o.n_ctx, o.cand_t2[c_idx], -1)
+    from .obs import UObs
+    stressed = UObs(kind, ids, num, o.edges, o.global_row.copy(), o.player_row.copy(),
+                    o.cand_type[c_idx], np.arange(target_cand, dtype=np.int64),
+                    t1, t2, o.cand_num[c_idx], True, target_ctx)
+    stressed.schema_id = o.schema_id
+    return pack(stressed)
+
+
 class Trainer:
     def __init__(self, args):
         self.args = args
         self.dev = torch.device(args.device)
         self.amp = self.dev.type == "cuda"
-        args.run.mkdir(parents=True, exist_ok=True)
+        if self.dev.type == "cuda":
+            # 开启 TensorFloat-32：让所有保留为 FP32 的小层也能跑在 GPU Tensor Core 上，提速数倍且不丢动态范围
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            if 0.0 < args.max_vram_frac < 1.0:
+                # 限制单进程最多使用物理显存的 92%：触顶时逼迫 PyTorch 立刻回收自身缓存碎片，
+                # 绝不让 Windows/WSL2 偷偷借用慢速系统内存导致训练慢几倍。
+                try:
+                    torch.cuda.set_per_process_memory_fraction(args.max_vram_frac, self.dev)
+                except RuntimeError:
+                    pass
+        if not args.bench:
+            args.run.mkdir(parents=True, exist_ok=True)
         cfg = N.UnifiedNetConfig(dim=args.dim, ctx_layers=args.ctx_layers, combat_layers=args.combat_layers,
                                  heads=args.heads, observation_schema="spire.public/1",
                                  value_hidden=args.value_hidden)
         self.net = N.UnifiedNet(cfg).to(self.dev)
         self.opt = torch.optim.AdamW(self.net.parameters(), lr=args.lr, weight_decay=0.0, betas=(0.9, 0.999))
-        self.ema = N.UnifiedNet(cfg).to(self.dev).eval()
+        # EMA 评估模型常驻 CPU 内存：它不参与采样和反向传播，放在 CPU 可直接省下 0.3～0.8 GB 宝贵显存
+        self.ema = N.UnifiedNet(cfg).eval()
         self.ema.load_state_dict(self.net.state_dict())
         for prm in self.ema.parameters():
             prm.requires_grad_(False)
         self.update = 0
-        self.opt_steps = 0      # optimizer steps over all sessions (LR warm-up)
+        self.opt_steps = 0      # 跨分段累计优化器步数（用于学习率预热）
         self.vnorm = ValueNorm()
         self.samples_total = 0
-        self.wall = 0.0          # training wall time over all sessions
-        self.timing = defaultdict(float)    # seconds per phase in the current update
+        self.wall = 0.0          # 跨分段累计训练总秒数
+        self.timing = defaultdict(float)    # 当前这次更新各阶段的耗时统计
         self.resume()
 
-    # ---------------------------------------------------------------- checkpoints
+    # ---------------------------------------------------------------- 检查点存取
     def _paths(self):
         return self.args.run / "latest.pt", self.args.run / "ema.pt"
 
@@ -340,77 +424,115 @@ class Trainer:
         from . import public_obs
         if ck["public_feature_version"] != public_obs.FEATURE_VERSION or ck["public_catalog_sha256"] != public_obs.CATALOG_SHA256:
             raise SystemExit(f"{latest}: observation version differs from the code; start a new --run")
-        if {"value_hidden": False, **ck["config"]} != N.asdict(self.net.cfg):   # older runs lack the key
+        if {"value_hidden": False, **ck["config"]} != N.asdict(self.net.cfg):
             raise SystemExit(f"{latest}: network config {ck['config']} differs from the arguments "
                              f"(was --size different from the first start? see sessions.jsonl in the run directory)")
         self.net.load_state_dict(ck["state"])
         self.ema.load_state_dict(ck["ema"])
         self.opt.load_state_dict(ck["opt"])
         self.update, self.samples_total, self.wall = ck["update"], ck["samples_total"], ck["wall"]
-        self.opt_steps = ck.get("optimizer_steps_total", self._adam_steps())   # older runs: Adam's own count
+        self.opt_steps = ck.get("optimizer_steps_total", self._adam_steps())
         if "value_norm" in ck:
             self.vnorm.load_state_dict(ck["value_norm"])
         print(f"resumed {latest}: update {self.update}, {self.samples_total} samples, {self.wall / 3600:.2f} h")
 
     def _adam_steps(self) -> int:
-        """Optimizer steps already taken, from AdamW's per-parameter state (0 before the first)."""
+        """从 AdamW 自身状态读取已走步数（用于兼容没有记录 optimizer_steps_total 的早期检查点）。"""
         for st in self.opt.state.values():
             if "step" in st:
                 return int(st["step"])
         return 0
 
     def lr_at(self, step: int) -> float:
-        """Linear warm-up over the first ``--warmup-steps`` optimizer steps, then constant."""
+        """前 --warmup-steps 步线性预热学习率，之后保持恒定。"""
         return self.args.lr * min(1.0, (step + 1) / max(1, self.args.warmup_steps))
 
     def save(self):
         from . import public_obs
         from .sim import sim
+        self.args.run.mkdir(parents=True, exist_ok=True)
         latest, ema = self._paths()
         meta = {"format": "spire_rl.unified/1", "config": N.asdict(self.net.cfg),
                 "public_catalog_sha256": public_obs.CATALOG_SHA256, "public_feature_version": public_obs.FEATURE_VERSION,
                 "macro_obs_version": int(sim.MACRO_OBS_VERSION), "combat_obs_version": int(sim.COMBAT_OBS_VERSION),
                 "ruleset": sim.ENGINE_RULESET_ID}
         full = dict(meta, state=self.net.state_dict(), ema=self.ema.state_dict(), opt=self.opt.state_dict(),
-                    update=self.update, optimizer_steps_total=self.opt_steps, value_norm=self.vnorm.state_dict(), samples_total=self.samples_total, wall=self.wall, args=vars(self.args) | {"run": str(self.args.run)})
+                    update=self.update, optimizer_steps_total=self.opt_steps, value_norm=self.vnorm.state_dict(),
+                    samples_total=self.samples_total, wall=self.wall,
+                    args=vars(self.args) | {"run": str(self.args.run)})
         for path, payload in ((latest, full), (ema, dict(meta, state=self.ema.state_dict(), value_norm=self.vnorm.state_dict(),
                                                           extra={"update": self.update}))):
             tmp = path.with_suffix(".tmp")
             torch.save(payload, tmp)
-            os.replace(tmp, path)          # never leave a half-written checkpoint
+            os.replace(tmp, path)          # 原子替换，绝不留下写了一半的损坏检查点
 
-    # ---------------------------------------------------------------- policy
+    # ---------------------------------------------------------------- 策略推理
     @torch.no_grad()
     def policy(self, packed, allowed, hidden=None):
-        """Sample actions; returns (actions, logp, values) for the given decisions."""
+        """对一批待决策局面跑网络推理，返回与输入顺序一一对应的 (采样动作, log概率, 真实单位价值估计)。
+        内部同样按序列长度分桶并受 infer_tokens 上限保护，防止大牌组或水晶球撑爆推理显存。"""
         self.net.eval()
-        acts, logps, vals = [], [], []
-        bs = self.args.infer_batch
-        for i in range(0, len(packed), bs):
+        n = len(packed)
+        acts_out = np.empty(n, np.int64)
+        logps_out = np.empty(n, np.float32)
+        vals_out = np.empty(n, np.float32)
+        pad_to = PAD_ALIGN if self.dev.type == "cuda" else 1
+        use_pin = self.dev.type == "cuda"
+        lengths = entity_lengths(packed) if n > 1 else None
+        for idx in microbatches(np.arange(n), self.args.infer_batch, lengths, self.args.infer_tokens):
             t0 = time.perf_counter()
-            obs = [unpack(x) for x in packed[i:i + bs]]
-            b = N.collate(obs)
+            obs = [unpack(packed[j]) for j in idx]
+            b = N.collate(obs, pad_to=pad_to, pin_memory=use_pin)
             if hidden is not None:
-                b.hidden = torch.from_numpy(np.stack(hidden[i:i + bs])).long()
-            b = b.to(self.dev, non_blocking=True)
+                h = torch.from_numpy(np.stack([hidden[j] for j in idx])).long()
+                b.hidden = h.pin_memory() if use_pin else h
+            b = b.to(self.dev, non_blocking=use_pin)
+            allow_cpu = _allowed_tensor([allowed[j] for j in idx], b.cmask.shape[1])
+            if use_pin:
+                allow_cpu = allow_cpu.pin_memory()
+            allow_dev = allow_cpu.to(self.dev, non_blocking=use_pin)
             t1 = time.perf_counter()
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
-                out = self.net(b)
-            lp = _masked_logp({"logp": out["logp"].float()}, _allowed_tensor(allowed[i:i + bs], b.cmask.shape[1]).to(self.dev))
+                out = self.net(b, need_aux=False)
+            lp = _masked_logp({"logp": out["logp"].float()}, allow_dev)
             a = torch.distributions.Categorical(logits=lp).sample()
-            acts.append(a.cpu()); logps.append(lp.gather(1, a[:, None])[:, 0].cpu()); vals.append(self._value_out(out["value"].float()).cpu())
-            t2 = time.perf_counter()        # .cpu() waits for the GPU
+            acts_out[idx] = a.cpu().numpy()
+            logps_out[idx] = lp.gather(1, a[:, None])[:, 0].cpu().numpy()
+            vals_out[idx] = self._value_out(out["value"].float()).cpu().numpy()
+            t2 = time.perf_counter()        # .cpu() 等待本块 GPU 完成
             self.timing["collect_prepare"] += t1 - t0
             self.timing["collect_network"] += t2 - t1
-        return torch.cat(acts).numpy(), torch.cat(logps).numpy(), torch.cat(vals).numpy()
+        return acts_out, logps_out, vals_out
 
     def _value_out(self, v):
-        """Network value output -> real reward units."""
+        """把网络输出的归一化价值转换回真实奖励尺度。"""
         return self.vnorm.denormalize(v) if self.args.value_norm else v
 
-    # ---------------------------------------------------------------- sampling
+    @torch.no_grad()
+    def _update_value_norm(self, targets) -> np.ndarray:
+        """更新价值目标的均值/标准差，并用 PopArt 同步调整价值头最后一层的线性权重与偏置：
+        保证统计量更新前后，同一个局面还原出的真实价值预测 V_real 严格连续、不发生跳变。
+        注：第 1 次更新前（weight == 0）网络还是随机初始状态，不做反向缩放以免放大随机初始噪声。"""
+        had_stats = self.vnorm.weight > 0.0
+        old_mean, old_std = self.vnorm.mean, self.vnorm.std
+        self.vnorm.update(targets)
+        if had_stats:
+            new_mean, new_std = self.vnorm.mean, self.vnorm.std
+            scale = old_std / new_std
+            shift = (old_mean - new_mean) / new_std
+            for model in (self.net, self.ema):
+                last = model.value_head[-1]
+                last.weight.mul_(scale)
+                last.bias.mul_(scale).add_(shift)
+                if model.cfg.value_hidden:
+                    hlast = model.hidden_value[-1]
+                    hlast.weight.mul_(scale)
+                    hlast.bias.mul_(scale)
+        return self.vnorm.normalize(targets).astype(np.float32)
+
+    # ---------------------------------------------------------------- 同步采样
     def collect(self, pool, steps):
-        """Lockstep sampling until ``--samples`` decisions; returns the batch and finished games."""
+        """多环境锁步推进直到采满 --samples 个决策，并计算优势与价值目标。"""
         n = len(steps)
         per_game = math.ceil(self.args.samples / n)
         buf = {k: [] for k in ("obs", "allowed", "hidden", "act", "logp", "val", "rew", "done", "combat", "floor", "fight")}
@@ -434,11 +556,10 @@ class Trainer:
             buf["fight"].append(np.array([s.fight for s in prev], np.int64))
             rew_t = np.array([s.reward for s in steps], np.float32)
             boots = [(i, s.boot) for i, s in enumerate(steps) if s.boot is not None]
-            if boots:       # practice win: settle with the value of the post-combat state
+            if boots:       # 练习战胜利：用战后奖励界面的价值估计做收尾结算（同层不额外打折）
                 obs_b = [x for _, x in boots]
                 _, _, v_b = self.policy(obs_b, [np.ones(len(x["cand_type"]), bool) for x in obs_b],
                                         [np.zeros(HIDDEN_CARDS, np.int32) for _ in obs_b] if use_hidden else None)
-                # post-combat state is on the same floor: no discount in two-level time
                 rew_t[[i for i, _ in boots]] += (1.0 if two_level else self.args.gamma) * v_b
             buf["rew"].append(rew_t)
             buf["done"].append(np.array([s.done for s in steps], bool))
@@ -464,7 +585,7 @@ class Trainer:
                 gae = delta + g * lam * nonterm * gae
                 adv[t] = gae
             ret = adv + val
-            full_return = np.zeros((T, n), np.float32); following = last_val.copy()   # lambda = 1: no value in the target
+            full_return = np.zeros((T, n), np.float32); following = last_val.copy()
             for t in reversed(range(T)):
                 following = rew[t] + g * (1.0 - done[t]) * following
                 full_return[t] = following
@@ -487,7 +608,7 @@ class Trainer:
             batch["hidden"] = np.stack(flat(buf["hidden"]))
         return batch, finished, steps, time.time() - t0
 
-    # ---------------------------------------------------------------- update
+    # ---------------------------------------------------------------- PPO 网络更新
     def learn(self, batch):
         a = self.args
         frac = min(1.0, self.update / max(1, a.ent_updates))
@@ -498,9 +619,8 @@ class Trainer:
             adv = normalize_by_group(adv, batch["combat"])
         else:
             adv = (adv - adv.mean()) / (adv.std() + 1e-8)
-        if a.value_norm:            # stats include this batch, then the loss is in normalized units
-            self.vnorm.update(batch["ret"])
-            ret_target = self.vnorm.normalize(batch["ret"]).astype(np.float32)
+        if a.value_norm:
+            ret_target = self._update_value_norm(batch["ret"])
         else:
             ret_target = batch["ret"]
         stats = {"policy_loss": [], "value_loss": [], "entropy": [], "kl": [], "clipfrac": []}
@@ -509,31 +629,48 @@ class Trainer:
         optimizer_steps, kl_max, kl_stop_at = 0, float("-inf"), None
         lengths = entity_lengths(batch["obs"]) if a.sort_micro else None
         real_tokens = padded_tokens = max_tokens = rows_done = 0
+        pad_to = PAD_ALIGN if self.dev.type == "cuda" else 1
+        use_pin = self.dev.type == "cuda"
         if self.dev.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.dev)
         for epoch in range(a.epochs):
             order = np.random.permutation(n)
             for mb_index, mb in enumerate(minibatches(order, a.minibatch)):
                 self.opt.zero_grad(set_to_none=True)
-                kls = []
+                # 在 GPU 上按每块真实样本占比加权累加统计量：
+                # 1) 避免每个 microbatch 调 5 次 .item() 把 CPU/GPU 流水线卡死；
+                # 2) 防止末尾小块（如长序列切出的十几行）在 KL 早停判断里占比过大。
+                mb_metrics = torch.zeros(5, dtype=torch.float64, device=self.dev)
                 for idx in microbatches(mb, a.micro, lengths, a.micro_tokens if a.sort_micro else 0):
                     t0 = time.perf_counter()
-                    b = N.collate([unpack(batch["obs"][i]) for i in idx])
+                    b = N.collate([unpack(batch["obs"][i]) for i in idx], pad_to=pad_to, pin_memory=use_pin)
                     rows = b.mask.shape[0]; rows_done += rows
                     real_tokens += int(b.mask.sum()) + int(b.c_mask.sum())
                     padded_tokens += rows * (b.mask.shape[1] + b.c_mask.shape[1])
-                    max_tokens = max(max_tokens, b.mask.shape[1] + b.c_mask.shape[1])
+                    max_tokens = max(max_tokens, int((b.mask.sum(1) + b.c_mask.sum(1)).max()))
                     if "hidden" in batch:
-                        b.hidden = torch.from_numpy(batch["hidden"][idx]).long()
-                    b = b.to(self.dev, non_blocking=True)
-                    allowed = _allowed_tensor([batch["allowed"][i] for i in idx], b.cmask.shape[1]).to(self.dev)
-                    act = torch.from_numpy(batch["act"][idx]).to(self.dev)
-                    old = torch.from_numpy(batch["logp"][idx]).to(self.dev)
-                    A = torch.from_numpy(adv[idx]).to(self.dev)
-                    R = torch.from_numpy(ret_target[idx]).to(self.dev)
+                        h = torch.from_numpy(batch["hidden"][idx]).long()
+                        b.hidden = h.pin_memory() if use_pin else h
+                    b = b.to(self.dev, non_blocking=use_pin)
+                    allow_cpu = _allowed_tensor([batch["allowed"][i] for i in idx], b.cmask.shape[1])
+                    act_cpu = torch.from_numpy(batch["act"][idx])
+                    old_cpu = torch.from_numpy(batch["logp"][idx])
+                    adv_cpu = torch.from_numpy(adv[idx])
+                    ret_cpu = torch.from_numpy(ret_target[idx])
+                    if use_pin:
+                        allow_cpu = allow_cpu.pin_memory()
+                        act_cpu = act_cpu.pin_memory()
+                        old_cpu = old_cpu.pin_memory()
+                        adv_cpu = adv_cpu.pin_memory()
+                        ret_cpu = ret_cpu.pin_memory()
+                    allowed = allow_cpu.to(self.dev, non_blocking=use_pin)
+                    act = act_cpu.to(self.dev, non_blocking=use_pin)
+                    old = old_cpu.to(self.dev, non_blocking=use_pin)
+                    A = adv_cpu.to(self.dev, non_blocking=use_pin)
+                    R = ret_cpu.to(self.dev, non_blocking=use_pin)
                     t1 = time.perf_counter()
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
-                        out = self.net(b)
+                        out = self.net(b, need_aux=False)
                     lp_all = _masked_logp({"logp": out["logp"].float()}, allowed)
                     lp = lp_all.gather(1, act[:, None])[:, 0]
                     ratio = torch.exp(lp - old)
@@ -541,15 +678,16 @@ class Trainer:
                     vl = (out["value"].float() - R).pow(2).mean()
                     p_all = lp_all.exp()
                     ent = -(p_all * lp_all.masked_fill(~allowed, 0.0)).sum(-1).mean()
-                    loss = (pl + a.vf_coef * vl - ent_coef * ent) * (len(idx) / len(mb))
+                    weight = len(idx) / len(mb)
+                    loss = (pl + a.vf_coef * vl - ent_coef * ent) * weight
                     loss.backward()
                     with torch.no_grad():
-                        kl = (old - lp).mean().item()
-                        kls.append(kl)
-                        stats["policy_loss"].append(pl.item()); stats["value_loss"].append(vl.item())
-                        stats["entropy"].append(ent.item()); stats["kl"].append(kl)
-                        stats["clipfrac"].append(((ratio - 1).abs() > a.clip).float().mean().item())
-                    t2 = time.perf_counter()        # .item() waits for the GPU
+                        kl_chunk = (old - lp).mean()
+                        clip_chunk = ((ratio - 1).abs() > a.clip).float().mean()
+                        mb_metrics += weight * torch.stack(
+                            (pl.detach(), vl.detach(), ent.detach(), kl_chunk, clip_chunk)
+                        ).double()
+                    t2 = time.perf_counter()
                     self.timing["learn_prepare"] += t1 - t0
                     self.timing["learn_network"] += t2 - t1
                 t3 = time.perf_counter()
@@ -559,9 +697,12 @@ class Trainer:
                     gr["lr"] = lr
                 self.opt.step()
                 self.opt_steps += 1
+                # 每个 minibatch 结束时只同步 1 次标量（每次更新共 32 次，替代原先的 1,000+ 次）
+                pl_v, vl_v, ent_v, mb_kl, clip_v = mb_metrics.cpu().tolist()
                 self.timing["learn_optimizer"] += time.perf_counter() - t3
                 optimizer_steps += 1
-                mb_kl = float(np.mean(kls))
+                stats["policy_loss"].append(pl_v); stats["value_loss"].append(vl_v)
+                stats["entropy"].append(ent_v); stats["kl"].append(mb_kl); stats["clipfrac"].append(clip_v)
                 kl_max = max(kl_max, mb_kl)
                 if mb_kl > a.target_kl:
                     stop = True
@@ -584,14 +725,20 @@ class Trainer:
         return out
 
     @torch.no_grad()
-    def ema_step(self, dt):
-        decay = math.exp(-dt / (self.args.ema_hours * 3600))
+    def ema_step(self, dt=None):
+        """按更新次数（而非墙钟秒数）平滑更新 CPU 上的 EMA 权重：
+        - 第 1 次更新时 decay=0，直接用第 1 次更新后的权重覆盖初始随机噪声；
+        - 早期按 (update - 1) / update 平滑过渡，稳定后按 exp(-1 / ema_updates) 指数滑动平均；
+        - 完全不受显卡卡顿、笔记本休眠或换机器（5090 <-> A100）影响。"""
+        u = max(1, self.update)
+        target_decay = math.exp(-1.0 / max(1.0, self.args.ema_updates))
+        decay = 0.0 if u <= 1 else min(target_decay, (u - 1) / u)
         for e, p_ in zip(self.ema.parameters(), self.net.parameters()):
-            e.mul_(decay).add_(p_.detach(), alpha=1 - decay)
+            e.mul_(decay).add_(p_.detach().to(device=e.device, dtype=e.dtype), alpha=1.0 - decay)
         for e, b in zip(self.ema.buffers(), self.net.buffers()):
-            e.copy_(b)
+            e.copy_(b.to(device=e.device, dtype=e.dtype))
 
-    # ---------------------------------------------------------------- main loop
+    # ---------------------------------------------------------------- 训练主循环
     def run(self):
         a = self.args
         stop = {"flag": False}
@@ -601,7 +748,7 @@ class Trainer:
                     a.practice, a.value_hidden)
         print(f"net {N.count_params(self.net) / 1e6:.1f}M params on {self.dev}; {a.workers} workers x {a.games} games")
         from .sim import sim
-        with open(a.run / "sessions.jsonl", "a") as f:     # one line per start: what was run, from which update
+        with open(a.run / "sessions.jsonl", "a") as f:
             f.write(json.dumps({"start": time.strftime("%Y-%m-%d %H:%M:%S"), "update": self.update,
                                 "ruleset": sim.ENGINE_RULESET_ID, "params_m": round(N.count_params(self.net) / 1e6, 1),
                                 "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}}) + "\n")
@@ -613,7 +760,7 @@ class Trainer:
                 t0 = time.time()
                 self.timing.clear()
                 batch, all_finished, steps, t_collect = self.collect(pool, steps)
-                finished = [f for f in all_finished if f["mode"] == "full"]     # run metrics: full games only
+                finished = [f for f in all_finished if f["mode"] == "full"]
                 practice = [f for f in all_finished if f["mode"] == "practice"]
                 t1 = time.time()
                 st = self.learn(batch)
@@ -621,7 +768,7 @@ class Trainer:
                 self.update += 1
                 self.samples_total += len(batch["act"])
                 self.wall += t2 - t0
-                self.ema_step(t2 - t0)
+                self.ema_step()
                 rec = {"update": self.update, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "wall_h": self.wall / 3600,
                        "samples": self.samples_total, "decisions_per_s": len(batch["act"]) / t_collect,
                        "collect_s": t_collect, "learn_s": t2 - t1, **st, **batch["diag"], "games": len(finished),
@@ -654,8 +801,10 @@ class Trainer:
             pool.close()
             print(f"saved {a.run} at update {self.update}")
 
+    # ---------------------------------------------------------------- 测速与高压显存检查
     def bench(self, seconds=60):
-        """Sampling decisions/s (policy forward included) and update throughput."""
+        """实测当前机器与规格下的采样速度、训练更新速度，并额外合成第三幕大局面检验后期显存是否安全。
+        全程只按真实训练配置（开启排序与 micro_tokens）运行，不写任何检查点文件。"""
         a = self.args
         pool = Pool(a.workers, a.games, a.seed, a.ascension, a.reward or None, a.practice, a.value_hidden)
         print(f"net {N.count_params(self.net) / 1e6:.1f}M params on {self.dev}; {a.workers} workers x {a.games} games")
@@ -666,44 +815,71 @@ class Trainer:
             while time.time() - t0 < seconds:
                 packed = [s.obs for s in steps]; allowed = [s.allowed for s in steps]
                 act, _, _ = self.policy(packed, allowed, [s.hidden for s in steps] if a.value_hidden else None)
-                batch_obs += packed; batch_allowed += allowed
+                batch_obs += packed; batch_allowed += [x.copy() for x in allowed]
                 steps = pool.act(act.tolist()); n += len(steps)
             dt = time.time() - t0
             print(f"sampling: {n / dt:.0f} decisions/s ({n} in {dt:.0f}s)")
             m = min(len(batch_obs), a.minibatch)
+            rng = np.random.default_rng(0)
             fake = {"obs": batch_obs[:m], "allowed": batch_allowed[:m],
-                    "act": np.zeros(m, np.int64), "logp": np.zeros(m, np.float32),
-                    "adv": np.random.randn(m).astype(np.float32), "ret": np.zeros(m, np.float32), "val": np.zeros(m, np.float32)}
+                    "act": np.zeros(m, np.int64), "logp": np.full(m, -1.0, np.float32),
+                    "adv": rng.standard_normal(m).astype(np.float32),
+                    "ret": rng.normal(-0.1, 0.03, m).astype(np.float32),
+                    "val": np.zeros(m, np.float32),
+                    "combat": np.array([bool(x["in_combat"]) for x in batch_obs[:m]])}
             if a.value_hidden:
                 fake["hidden"] = np.zeros((m, HIDDEN_CARDS), np.int32)
-            # Always-allowed candidate 0 keeps the fake batch valid.
             for row in fake["allowed"]:
                 row[0] = True
-            saved = (a.epochs, a.target_kl, a.micro, a.sort_micro)
+            saved = (a.epochs, a.target_kl, a.micro)
             a.epochs, a.target_kl = 1, float("inf")
             lengths = entity_lengths(fake["obs"])
             print(f"entities per row: run context mean {lengths[:, 0].mean():.0f} max {lengths[:, 0].max()}, "
-                  f"combat mean {lengths[:, 1].mean():.0f} max {lengths[:, 1].max()}")
+                  f"combat mean {lengths[:, 1].mean():.0f} max {lengths[:, 1].max()}, "
+                  f"candidates mean {lengths[:, 2].mean():.1f} max {lengths[:, 2].max()}")
             sweep = [int(x) for x in a.bench_micro.split(",") if x] or [a.micro]
-            # The first pass also warms up CUDA kernels and the allocator; time each setting after it.
-            self.learn({**fake, "obs": fake["obs"][:min(m, 512)], "allowed": fake["allowed"][:min(m, 512)],
-                        **{k: fake[k][:min(m, 512)] for k in ("act", "logp", "adv", "ret", "val")}})
+            w_n = min(m, 512)
+            warm = {k: (v[:w_n] if isinstance(v, (list, np.ndarray)) else v) for k, v in fake.items()}
+            self.learn(warm)
+            dt2 = 1.0
             for micro in sweep:
-                for sort in (False, True):
-                    a.micro, a.sort_micro = micro, sort
-                    self.timing.clear()
-                    t1 = time.time(); st = self.learn(fake); dt2 = time.time() - t1
-                    mem = st.get("gpu_memory_gib", {})
-                    print(f"update micro {micro} {'sorted' if sort else 'random'}: {m / dt2:.0f} samples/s per epoch "
-                          f"({m} in {dt2:.1f}s; padded/real tokens {st['learn_tokens']['padded_over_real']:.2f}; "
-                          f"peak reserved {mem.get('peak_reserved', float('nan')):.1f} GiB, "
-                          f"free after {mem.get('free_after', float('nan')):.1f} of {mem.get('total', float('nan')):.1f} GiB)")
-            a.epochs, a.target_kl, a.micro, a.sort_micro = saved
-            per_update = a.samples / (n / dt) + a.epochs * a.samples / (m / dt2)
-            print(f"estimate per update of {a.samples} samples x {a.epochs} epochs: {per_update / 60:.1f} min; "
-                  f"{3600 * a.samples / per_update / 1e6:.2f}M decisions/hour")
+                a.micro = micro
+                if self.dev.type == "cuda":
+                    torch.cuda.empty_cache()
+                self.timing.clear()
+                t1 = time.time(); st = self.learn(fake); dt2 = time.time() - t1
+                mem = st.get("gpu_memory_gib", {})
+                print(f"update micro {micro} (tokens_cap={a.micro_tokens}): {m / dt2:.0f} samples/s per epoch "
+                      f"({m} in {dt2:.1f}s; padded/real {st['learn_tokens']['padded_over_real']:.2f}; "
+                      f"peak alloc {mem.get('peak_allocated', float('nan')):.2f} GiB, "
+                      f"peak reserved {mem.get('peak_reserved', float('nan')):.2f} / {mem.get('total', float('nan')):.1f} GiB)")
+            # 合成第三幕大牌组/多候选高压测试（192 局外 + 64 战斗实体 + 64 候选动作），提前暴露后期 OOM 风险
+            stress_n = min(m, max(256, a.micro * 2))
+            stress_obs = [_make_late_game_stress_obs(fake["obs"][i % len(fake["obs"])]) for i in range(stress_n)]
+            stress_batch = {
+                "obs": stress_obs,
+                "allowed": [np.ones(64, bool) for _ in range(stress_n)],
+                "act": np.zeros(stress_n, np.int64),
+                "logp": np.full(stress_n, -1.0, np.float32),
+                "adv": rng.standard_normal(stress_n).astype(np.float32),
+                "ret": rng.normal(-0.1, 0.03, stress_n).astype(np.float32),
+                "val": np.zeros(stress_n, np.float32),
+                "combat": np.ones(stress_n, bool),
+            }
+            if a.value_hidden:
+                stress_batch["hidden"] = np.zeros((stress_n, HIDDEN_CARDS), np.int32)
             if self.dev.type == "cuda":
-                print(f"peak GPU memory {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
+                torch.cuda.empty_cache()
+            st_stress = self.learn(stress_batch)
+            smem = st_stress.get("gpu_memory_gib", {})
+            print(f"late-game stress (M=192, K=64, C=64): "
+                  f"peak alloc {smem.get('peak_allocated', float('nan')):.2f} GiB, "
+                  f"peak reserved {smem.get('peak_reserved', float('nan')):.2f} / {smem.get('total', float('nan')):.1f} GiB")
+            a.epochs, a.target_kl, a.micro = saved
+            per_update = a.samples / (n / dt) + a.epochs * a.samples / (m / dt2)
+            print(f"estimate per update of {a.samples} samples x {a.epochs} epochs: {per_update / 60:.1f} min "
+                  f"(~{11.5 * 60 / (per_update / 60):.0f} updates in 11.5h; "
+                  f"{3600 * a.samples / per_update / 1e6:.2f}M decisions/hour)")
         finally:
             pool.close()
 

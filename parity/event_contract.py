@@ -53,7 +53,7 @@ INITIAL_OPTIONS = {
     "TRASH_HEAP": ("DIVE_IN", "GRAB"),
     "WATERLOGGED_SCRIPTORIUM": ("BLOODY_INK", "TENTACLE_QUILL", "PRICKLY_SPONGE"),
     "WHISPERING_HOLLOW": ("GOLD", "HUG"),
-    "WOOD_CARVINGS": ("SNAKE", "BIRD", "TORUS"),
+    "WOOD_CARVINGS": ("BIRD", "SNAKE", "TORUS"),
     "ZEN_WEAVER": ("BREATHING_TECHNIQUES", "EMOTIONAL_AWARENESS", "ARACHNID_ACUPUNCTURE"),
 }
 # Page numbers are the simulator's existing explicit state machine; the strings

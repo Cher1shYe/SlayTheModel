@@ -62,6 +62,11 @@ def native_navigation_request(frame):
     return {"revision": frame["revision"], "actionId": navigation[0]["id"]}
 
 
+# 全部 8 位先古（第 1 幕 Neow + 第 2/3 幕先古）统一走 neow 选遗物路线，候选直接指向遗物实体本身
+ANCIENT_EVENTS = frozenset({"NEOW", "DARV", "OROBAS", "PAEL", "TEZCATARA", "NONUPEIPE", "TANX", "VAKUU"})
+ANCIENT_MODELS = frozenset("EVENT." + k for k in ANCIENT_EVENTS)
+
+
 def native_screen(frame):
     raw = frame.get("screen")
     screens = {"NRewardsScreen": "rewards", "card_reward": "card_reward",
@@ -72,7 +77,7 @@ def native_screen(frame):
                "crystal_sphere": "crystal_sphere", "relic_selection": "relic_selection",
                "card_bundle": "card_bundle"}
     if raw in ("event", "NEventRoom"):
-        return "neow" if frame.get("surfaceModelId") == "EVENT.NEOW" else "event"
+        return "neow" if frame.get("surfaceModelId") in ANCIENT_MODELS else "event"
     screen = screens.get(raw, raw)
     if screen == "crystal_sphere" and (frame.get("board") or {}).get("finished"):
         return "event"
@@ -140,12 +145,15 @@ def _occurrence(frame, action, fingerprint):
     raise Error("ambiguous public duplicate card choice")
 
 
-def simulator_choice_keys(rc, sim):
-    """UID-indexed public picker cards. UIDs are used only to route locally."""
-    if not hasattr(sim, "public_model_state"):
-        return {}
+def simulator_choice_keys(rc, sim, public_model=None):
+    """UID-indexed public picker cards. UIDs are used only to route locally.
+    若调用方已导出 ``public_model`` 则直接复用，避免在选牌循环中重复调 C++ ``public_model_state``。"""
+    if public_model is None:
+        if not hasattr(sim, "public_model_state"):
+            return {}
+        public_model = sim.public_model_state(rc)
     return {str(c["transportId"]): card_key(c, "simulator")
-            for c in sim.public_model_state(rc).get("choices", [])}
+            for c in public_model.get("choices", [])}
 
 
 def native_extra_key(frame, screen, action, enemies):
@@ -264,28 +272,42 @@ def simulator_screen(rc, sim):
     if getattr(rc, "card_grid_kind", 0):
         return "card_selection"
     if rc.screen == sim.RunScreen.EVENT:
+        if rc.event_card_selection:
+            return "card_selection"
         if rc.event_name == "CRYSTAL_SPHERE" and rc.event_page == 1:
             return "crystal_sphere"
         if rc.event_name == "FAKE_MERCHANT" and rc.event_page == 0:
             return "shop"
-        if rc.event_name == "NEOW" and rc.event_page in (0, 127):
+        if rc.event_name in ANCIENT_EVENTS and rc.event_page in (0, 127):
             return "neow"
-        if rc.event_card_selection:
-            return "card_selection"
         return "event"
     return {sim.RunScreen.MAP: "map", sim.RunScreen.REWARDS: "rewards",
             sim.RunScreen.CARD_REWARD: "card_reward", sim.RunScreen.REST: "rest",
             sim.RunScreen.SHOP: "shop", sim.RunScreen.TREASURE: "treasure"}.get(rc.screen)
 
 
-def simulator_extra_key(rc, sim, catalog, action, enemies=None):
+_ENUM_NAMES_CACHE: dict = {}
+
+
+def _enum_action_name(enum_cls, action_type: int) -> str | None:
+    """缓存 pybind11 枚举值到名称的映射，避免每次动作都跑 dir() 反射遍历。"""
+    table = _ENUM_NAMES_CACHE.get(enum_cls)
+    if table is None:
+        by_val: dict[int, list[str]] = {}
+        for name in dir(enum_cls):
+            if name.isupper():
+                by_val.setdefault(int(getattr(enum_cls, name)), []).append(name)
+        table = _ENUM_NAMES_CACHE[enum_cls] = {k: v[0] for k, v in by_val.items() if len(v) == 1}
+    return table.get(action_type)
+
+
+def simulator_extra_key(rc, sim, catalog, action, enemies=None, choice_keys=None):
     Key, Error, _ = _api()
     action_type, index = int(action[0]), int(action[1])
     enum = sim.ActionType if rc.screen == sim.RunScreen.COMBAT else sim.RunActionType
-    names = [name for name in dir(enum) if name.isupper() and int(getattr(enum, name)) == action_type]
-    if len(names) != 1:
+    name = _enum_action_name(enum, action_type)
+    if name is None:
         raise Error(f"unknown simulator action type {action_type}")
-    name = names[0]
     ctx = rc.battle if rc.screen == sim.RunScreen.COMBAT else rc
     if name in ("USE_POTION", "DISCARD_POTION"):
         belt = list(ctx.potion_belt)
@@ -331,7 +353,7 @@ def simulator_extra_key(rc, sim, catalog, action, enemies=None):
     if name == "TAKE_CARD":
         cards = list(rc.offered)
         card = cards[index]
-        public_keys = simulator_choice_keys(rc, sim)
+        public_keys = simulator_choice_keys(rc, sim) if choice_keys is None else choice_keys
         key_for = lambda c: public_keys.get(str(c[2]), (catalog.card(c[0]), int(c[1])))
         fp = key_for(card)
         return Key("take_card", (*fp, sum(key_for(c) == fp for c in cards[:index])))
@@ -376,7 +398,7 @@ def simulator_extra_key(rc, sim, catalog, action, enemies=None):
         if not cards:
             raise Error(f"simulator card grid {rc.card_grid_kind} has no public cards binding")
         card = cards[index]
-        public_keys = simulator_choice_keys(rc, sim)
+        public_keys = simulator_choice_keys(rc, sim) if choice_keys is None else choice_keys
         key_for = lambda c: public_keys.get(str(c[2]), (catalog.card(c[0]), int(c[1])))
         if name == "SELECT_GRID_CARD" and int(rc.card_grid_kind) == 5:
             return Key("select_bundle", (tuple(key_for(c) for c in cards[index * 3:index * 3 + 3]),))

@@ -9,7 +9,10 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Potions;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Hooks;
+using MegaCrit.Sts2.Core.HoverTips;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Relics;
+using MegaCrit.Sts2.Core.Saves.Runs;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
@@ -64,7 +67,7 @@ public sealed partial class NativeGameBridge
             frame.Title = NativeView.ModelName(model);
             frame.SurfaceModelId = model.Id.ToString();
             frame.Decision = new { eventId = model.Id.ToString(), pageKey = model.Description?.LocEntryKey,
-                finished = model.IsFinished };
+                finished = model.IsFinished, hasOptionHints = true };
         }
         if (surface.GetType().Name == "NRewardsScreen")
         {
@@ -160,9 +163,11 @@ public sealed partial class NativeGameBridge
                 frame.Actions[^1].OptionModelId = eventOption.Option.Relic?.Id.ToString();
                 frame.Actions[^1].OptionIsProceed = eventOption.Option.IsProceed;
                 var evt = NativeView.Get(surface, "_event") as EventModel;
+                string optKey = EventOptionKey(evt, eventOption);
                 frame.Actions[^1].Metadata = new { eventId = evt?.Id.ToString(),
-                    pageKey = evt?.Description?.LocEntryKey, optionKey = EventOptionKey(evt, eventOption),
-                    isProceed = eventOption.Option.IsProceed };
+                    pageKey = evt?.Description?.LocEntryKey, optionKey = optKey,
+                    isProceed = eventOption.Option.IsProceed,
+                    optionHint = DescribeEventOptionHint(evt, eventOption, optKey) };
             }
             else if (control is NRestSiteButton restOption)
                 frame.Actions[^1].Metadata = new { role = "rest", optionId = restOption.Option.OptionId };
@@ -235,6 +240,103 @@ public sealed partial class NativeGameBridge
             return option.TextKey + "@" + slot + ":" + potion.Id + ":" + type.ToString().ToUpperInvariant();
         }
         return option.TextKey;
+    }
+
+    // 导出事件/先古按钮在原生界面上公开显示的动态物品与动态数值（与模拟器 public_event_options 一一对应）
+    private object? DescribeEventOptionHint(EventModel? model, NEventOptionButton button, string optKey)
+    {
+        if (model is null || button.Option.IsProceed || model.IsFinished) return null;
+        var opt = button.Option;
+        var owner = model.Owner;
+        string entry = model.Id.Entry;
+        if (opt.Relic is DustyTome dusty && dusty.AncientCard is not null)
+        {
+            var card = ModelDb.GetById<CardModel>(dusty.AncientCard).ToMutable();
+            card.UpgradeInternal();
+            card.FinalizeUpgradeInternal();
+            return new { card = DescribePublicCard(card, "offer") };
+        }
+        if (opt.Relic is SeaGlass sea && sea.CharacterId is not null)
+            return new { characterPool = sea.CharacterId.Entry };
+        if (opt.Relic is TouchOfOrobas touch && touch.UpgradedRelic is not null)
+            return new { relic = touch.UpgradedRelic.ToString() };
+        if (opt.Relic is ArchaicTooth tooth && tooth.AncientCard is SerializableCard sc)
+            return new { card = DescribePublicCard(CardModel.FromSerializable(sc), "offer") };
+        if (entry == "WELCOME_TO_WONGOS" && optKey.EndsWith(".FEATURED_ITEM", StringComparison.Ordinal)
+            && NativeView.Get(model, "_featuredItem") is RelicModel featured)
+            return new { relic = featured.Id.ToString(), goldDelta = -200 };
+        if (entry == "SLIPPERY_BRIDGE")
+        {
+            if (optKey.EndsWith(".OVERCOME", StringComparison.Ordinal)
+                && NativeView.Get(model, "_randomCardToLose") is CardModel loseCard)
+                return new { card = DescribePublicCard(loseCard, "offer"), loseCard = true };
+            if (optKey.Contains(".options.HOLD_ON_", StringComparison.Ordinal))
+                return new { hpDelta = -model.DynamicVars["HpLoss"].IntValue };
+        }
+        if (entry == "RELIC_TRADER")
+        {
+            int idx = optKey.EndsWith(".TOP", StringComparison.Ordinal) ? 0
+                : optKey.EndsWith(".MIDDLE", StringComparison.Ordinal) ? 1
+                : optKey.EndsWith(".BOTTOM", StringComparison.Ordinal) ? 2 : -1;
+            if (idx >= 0 && NativeView.Get(model, "_ownedRelics") is IReadOnlyList<RelicModel> owned
+                && NativeView.Get(model, "_newRelics") is IReadOnlyList<RelicModel> gained
+                && idx < owned.Count && idx < gained.Count)
+                return new { relic = gained[idx].Id.ToString(), loseRelic = owned[idx].Id.ToString() };
+        }
+        if (entry == "RANWID_THE_ELDER" && owner is not null)
+        {
+            if (optKey.EndsWith(".POTION", StringComparison.Ordinal))
+            {
+                var pModel = opt.HoverTips.Select(t => t.CanonicalModel).OfType<PotionModel>().FirstOrDefault();
+                int slot = pModel is null ? -1 : Array.FindIndex(owner.PotionSlots.ToArray(), s => s?.Id == pModel.Id);
+                if (pModel is not null && slot >= 0)
+                    return new { potion = pModel.Id.ToString(), potionSlot = slot, losePotion = true };
+            }
+            if (optKey.EndsWith(".RELIC", StringComparison.Ordinal))
+            {
+                var rModel = opt.HoverTips.Select(t => t.CanonicalModel).OfType<RelicModel>().FirstOrDefault();
+                if (rModel is not null) return new { loseRelic = rModel.Id.ToString() };
+            }
+        }
+        if (entry == "STONE_OF_ALL_TIME" && optKey.EndsWith(".LIFT", StringComparison.Ordinal)
+            && owner is not null && NativeView.Get(model, "_drinkAndLiftPotion") is PotionModel liftPot)
+        {
+            int slot = Array.IndexOf(owner.PotionSlots.ToArray(), liftPot);
+            if (slot >= 0) return new { potion = liftPot.Id.ToString(), potionSlot = slot, losePotion = true, maxHpDelta = 10 };
+        }
+        if (entry == "ABYSSAL_BATHS" && (optKey.EndsWith(".IMMERSE", StringComparison.Ordinal) || optKey.EndsWith(".LINGER", StringComparison.Ordinal)))
+            return new { hpDelta = -model.DynamicVars.Damage.IntValue, maxHpDelta = model.DynamicVars.MaxHp.IntValue };
+        if (entry == "CRYSTAL_SPHERE" && optKey.EndsWith(".UNCOVER_FUTURE", StringComparison.Ordinal))
+            return new { goldDelta = -model.DynamicVars["UncoverFutureCost"].IntValue };
+        if (entry == "DENSE_VEGETATION" && optKey.EndsWith(".TRUDGE_ON", StringComparison.Ordinal))
+            return new { goldDelta = model.DynamicVars.Gold.IntValue, hpDelta = -model.DynamicVars.HpLoss.IntValue };
+        if (entry == "JUNGLE_MAZE_ADVENTURE")
+        {
+            if (optKey.EndsWith(".SOLO_QUEST", StringComparison.Ordinal))
+                return new { goldDelta = model.DynamicVars["SoloGold"].IntValue, hpDelta = -model.DynamicVars["SoloHp"].IntValue };
+            if (optKey.EndsWith(".JOIN_FORCES", StringComparison.Ordinal))
+                return new { goldDelta = model.DynamicVars["JoinForcesGold"].IntValue };
+        }
+        if (entry == "LOST_WISP" && optKey.EndsWith(".SEARCH", StringComparison.Ordinal))
+            return new { goldDelta = model.DynamicVars.Gold.IntValue };
+        if (entry == "LUMINOUS_CHOIR" && optKey.EndsWith(".OFFER_TRIBUTE", StringComparison.Ordinal))
+            return new { goldDelta = -model.DynamicVars.Gold.IntValue };
+        if (entry == "SUNKEN_STATUE" && optKey.EndsWith(".DIVE_INTO_WATER", StringComparison.Ordinal))
+            return new { goldDelta = model.DynamicVars.Gold.IntValue, hpDelta = -model.DynamicVars["HpLoss"].IntValue };
+        if (entry == "SUNKEN_TREASURY")
+        {
+            if (optKey.EndsWith(".FIRST_CHEST", StringComparison.Ordinal))
+                return new { goldDelta = model.DynamicVars["SmallChestGold"].IntValue };
+            if (optKey.EndsWith(".SECOND_CHEST", StringComparison.Ordinal))
+                return new { goldDelta = model.DynamicVars["LargeChestGold"].IntValue };
+        }
+        if (entry == "THIS_OR_THAT" && optKey.EndsWith(".PLAIN", StringComparison.Ordinal))
+            return new { goldDelta = model.DynamicVars.Gold.IntValue, hpDelta = -model.DynamicVars.HpLoss.IntValue };
+        if (entry == "WHISPERING_HOLLOW" && optKey.EndsWith(".GOLD", StringComparison.Ordinal))
+            return new { goldDelta = model.DynamicVars.Gold.IntValue };
+        if (entry == "TABLET_OF_TRUTH" && optKey == "TABLET_OF_TRUTH.pages.DECIPHER_4.options.DECIPHER")
+            return new { maxHpDelta = -model.DynamicVars["DecipherMaxHpLoss"].IntValue };
+        return null;
     }
 
     private static bool CanClaimReward(NRewardButton button)

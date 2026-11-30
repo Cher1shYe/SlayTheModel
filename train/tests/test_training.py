@@ -406,8 +406,148 @@ def test_size_and_machine_presets():
     a = ppo.parse(["--run", "x", "--size", "small", "--machine", "5090"])
     assert (a.dim, a.ctx_layers, a.combat_layers, a.heads, a.lr) == (384, 6, 6, 6, 6e-5)
     assert (a.workers, a.games, a.micro, a.micro_tokens) == (6, 16, 128, 16000)
+    m = ppo.parse(["--run", "x", "--size", "medium", "--machine", "5090"])
+    assert (m.dim, m.ctx_layers, m.combat_layers, m.heads, m.lr) == (512, 8, 8, 8, 4.5e-5)
+    l4 = ppo.parse(["--run", "x", "--size", "medium", "--machine", "l4"])
+    assert (l4.games, l4.micro, l4.micro_tokens) == (16, 128, 16000) and 1 <= l4.workers <= 12
     b = ppo.parse(["--run", "x", "--size", "large", "--machine", "a100", "--micro", "64", "--lr", "1e-5"])
-    assert (b.dim, b.micro, b.micro_tokens, b.lr) == (768, 64, 32000, 1e-5)
+    assert (b.dim, b.micro, b.micro_tokens, b.lr) == (768, 64, 24000, 1e-5)
+    assert 1 <= b.workers <= 16
     c = ppo.parse(["--run", "x"])                    # no preset: the run 1-3 defaults
     assert (c.dim, c.ctx_layers, c.micro, c.micro_tokens, c.lr) == (768, 12, 256, 0, 3e-5)
     assert ppo.SIZES["large"] == {k: getattr(c, k) for k in ppo.SIZES["large"]}
+
+
+def test_game_boundary_forced_steps_never_corrupt_previous_game(monkeypatch):
+    """When an episode ends, auto-starting the next episode may advance through 1-candidate forced steps
+    (or even fail immediately). Those steps must never overwrite the finished episode's info or reward."""
+    g = rollout.Game(101, 10)
+    step = g.next_decision()
+    assert step.obs is not None
+    first_seed = g.seed
+    # Force an instant stall/cap loss on the next decision while injecting a failure on the replacement game's first step
+    g.driver.decisions = D.DECISION_CAP
+    orig_new_game = g._new_game
+    calls = {"n": 0}
+
+    def boom_new_game():
+        orig_new_game()
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Make the replacement game immediately hit DECISION_CAP too, testing nested episode boundary!
+            g.driver.decisions = D.DECISION_CAP
+
+    monkeypatch.setattr(g, "_new_game", boom_new_game)
+    end_step = g.act(int(np.flatnonzero(step.allowed)[0]))
+    assert calls["n"] >= 2
+    assert end_step.done is True
+    assert end_step.info is not None and end_step.info["seed"] == first_seed and end_step.info["reason"] == "cap"
+    # Reward should reflect only the first game's terminal loss (-0.1 - hp potential), NOT double-penalized!
+    assert -0.22 <= end_step.reward < 0.0
+
+
+def test_three_column_microbatches_separate_combat_and_cap_candidates():
+    """3-column lengths [M, K, C] keep non-combat (K=0) apart from combat (K>0) and shrink chunks when C is huge."""
+    from spire_rl import ppo
+    # 4 non-combat rows (K=0, one with Crystal Sphere C=240) and 4 combat rows (K=35..40)
+    lengths = np.array([
+        [100, 0, 4],
+        [120, 38, 6],
+        [110, 0, 240],   # Crystal Sphere style high candidate count
+        [115, 35, 5],
+        [95, 0, 3],
+        [130, 40, 8],
+        [105, 0, 5],
+        [125, 36, 7],
+    ], dtype=np.int64)
+    chunks = ppo.microbatches(np.arange(8), 4, lengths, tokens=600)
+    assert sorted(np.concatenate(chunks).tolist()) == list(range(8))
+    # Every chunk before the first combat chunk has K == 0, and Crystal Sphere row (row 2, width >= 112+8+240=360)
+    # cannot be batched with 2+ rows under tokens=600.
+    for ch in chunks:
+        if 2 in ch:
+            assert len(ch) == 1
+        ks = lengths[ch, 1]
+        assert (ks == 0).all() or (ks > 0).all()
+
+
+def test_padded_collate_matches_unpadded_forward():
+    """Rounding M and K up to multiples of 16 changes tensor strides only; masked attention outputs must match."""
+    import torch
+    from spire_rl import net as N
+    _, s_map = _first("map")
+    _, s_cmb = _first("combat")
+    obs = [p.encode(s_map), p.encode(s_cmb)]
+    torch.manual_seed(7)
+    model = N.UnifiedNet(N.UnifiedNetConfig(dim=32, ctx_layers=2, combat_layers=2, heads=2,
+                                            observation_schema=p.SCHEMA_ID)).eval()
+    b1 = N.collate(obs, pad_to=1)
+    b16 = N.collate(obs, pad_to=16)
+    assert b16.kind.shape[1] % 16 == 0 and b16.c_kind.shape[1] % 16 == 0
+    assert b16.ctype.shape[1] == b1.ctype.shape[1]
+    with torch.no_grad():
+        o1 = model(b1, need_aux=False)
+        o16 = model(b16, need_aux=False)
+    assert "q_logit" not in o1
+    assert torch.allclose(o1["logp"].masked_fill(~b1.cmask, 0.0),
+                          o16["logp"].masked_fill(~b16.cmask, 0.0), atol=1e-5)
+    assert torch.allclose(o1["value"], o16["value"], atol=1e-5)
+
+
+def test_popart_value_norm_preserves_real_predictions(tmp_path):
+    """Updating ValueNorm stats must rescale value_head (and hidden_value) so denormalized V_real is invariant."""
+    import torch
+    from spire_rl import net as N, ppo
+    _, s = _first("combat")
+    b = N.collate([p.encode(s)])
+    b.hidden = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]], dtype=torch.long)
+    args = ppo.parse(["--run", str(tmp_path / "popart"), "--dim", "32", "--ctx-layers", "1",
+                      "--combat-layers", "1", "--heads", "2", "--value-hidden", "--device", "cpu"])
+    t = ppo.Trainer(args)
+    t.net.eval()
+    rng = np.random.default_rng(42)
+    # First update initializes stats from scratch; subsequent updates trigger PopArt rescaling
+    t._update_value_norm(rng.normal(-0.1, 0.05, 512))
+    with torch.no_grad():
+        before_net = t._value_out(t.net(b, need_aux=False)["value"].float()).clone()
+        before_ema = t._value_out(t.ema(b, need_aux=False)["value"].float()).clone()
+    t._update_value_norm(rng.normal(0.8, 0.4, 512))
+    with torch.no_grad():
+        after_net = t._value_out(t.net(b, need_aux=False)["value"].float())
+        after_ema = t._value_out(t.ema(b, need_aux=False)["value"].float())
+    assert torch.allclose(before_net, after_net, atol=1e-5)
+    assert torch.allclose(before_ema, after_ema, atol=1e-5)
+
+
+def test_ema_updates_by_step_not_wall_clock(tmp_path):
+    """EMA lives on CPU, overwrites random init at update=1, and smooths by update count afterward."""
+    import torch
+    from spire_rl import ppo
+    args = ppo.parse(["--run", str(tmp_path / "ema"), "--dim", "32", "--ctx-layers", "1",
+                      "--combat-layers", "1", "--heads", "2", "--ema-updates", "10", "--device", "cpu"])
+    t = ppo.Trainer(args)
+    assert next(t.ema.parameters()).device.type == "cpu"
+    with torch.no_grad():
+        for prm in t.net.parameters():
+            prm.fill_(2.0)
+    t.update = 1
+    t.ema_step()  # update 1: decay == 0 -> exact copy of net (drops random init)
+    assert all(torch.allclose(e, torch.full_like(e, 2.0)) for e in t.ema.parameters())
+    with torch.no_grad():
+        for prm in t.net.parameters():
+            prm.fill_(4.0)
+    t.update = 2
+    t.ema_step()  # update 2: decay == min(exp(-0.1), 1/2) == 0.5 -> halfway between 2.0 and 4.0
+    assert all(torch.allclose(e, torch.full_like(e, 3.0)) for e in t.ema.parameters())
+
+
+def test_bench_runs_with_stress_check_without_creating_run_dir(tmp_path):
+    """--bench runs sampling, sorted/token-capped learn, and synthetic Act-3 stress check without touching --run."""
+    from spire_rl import ppo
+    bench_dir = tmp_path / "no_such_bench_dir"
+    args = ppo.parse(["--run", str(bench_dir), "--size", "tiny", "--workers", "1", "--games", "2",
+                      "--samples", "32", "--minibatch", "16", "--micro", "8", "--micro-tokens", "4000",
+                      "--infer-batch", "8", "--device", "cpu", "--bench"])
+    t = ppo.Trainer(args)
+    t.bench(seconds=1.5)
+    assert not bench_dir.exists()

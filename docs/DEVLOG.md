@@ -1590,3 +1590,63 @@ ruleset **`native-41cef1ea-port-v17`**；数据布局没有变化，快照仍为
 - 对比的两边都用默认 `--ent-updates 3000`（第三轮的 450 是按大网络 12 小时的更新数定的；对比要两边一样）。
 
 **验证（本机 CPU）**：small 预设训练 1 次更新、存盘、续跑到第 2 次；用 `--size` 不写（默认 large）续跑同一目录被拒绝并提示看 `sessions.jsonl`；`evaluate.py` 读 small 的 `ema.pt` 跑 8 局正常。新增 `test_size_and_machine_presets`；训练 Python 105 通过 + 1 跳过。**GPU 上的速度和显存都没测过**，这正是手册第 2 步要测的；small 的瓶颈可能转到 CPU（5090 训练机只有 8 线程）。
+
+
+## 61. 第四轮 5090 日志定位、端到端显存/速度/训练正确性修复、主力网络切到 `medium`（69M）（2026-11-29，America/Los_Angeles；模拟器与 `FEATURE_VERSION=12` 不变）
+
+**背景与第四轮实测数据（`runs/5090-large/log.jsonl`，2026-11-28，v31，`--size large --machine 5090`）**：
+- 用户在 5090（24 GB 笔记本，WSL2 8 线程）上按第 60 节预设（`micro=128, micro_tokens=16000`）跑了 8.14 小时、35 次更新、229 万决策，0 异常；平均楼层 3.4 → 9.4，价值解释方差 0.85，`value_ev_macro` 升到 0.43。
+- **已确认变慢与 OOM 根因**：虽然实际活跃张量峰值（`peak_allocated`）只有 **11.35–11.42 GiB**（不到 24 GB 的一半），但因每个小批 `(B, M, K, C)` 长度逐批微变且未开启可扩展虚拟显存段，PyTorch `CUDACachingAllocator` 碎片使保留显存（`peak_reserved`）在第 1 次更新就冲到 **24.31 GiB**（超过 `total = 23.86 GiB`，`free_after = 0.0`），触发 Windows/WSL2 静默借用系统内存：`collect_network` 从第 1 次更新的 58.7 秒跳到第 2 次更新的 145.4 秒（慢 2.5 倍）；第 31 次更新有 1 局进第二幕遇到水晶球（`max_per_row` 从 178 跳到 266，候选动作达 240+），`peak_reserved` 再涨 620 MiB 到 **25.11 GiB**。
+
+**算力与四种网络规格核算（已确认静态参数量与显存）**：
+- 静态参数量（`spire.public/1`，词表 7,162）：`large` 218.1M（FP32 权重 0.81 GiB，GPU 常驻权重+梯度+AdamW 约 3.25 GiB）、`medium` 69.4M（GPU 常驻约 1.03 GiB）、`small` 31.8M（0.47 GiB）、`tiny` 11.4M（0.17 GiB）。
+- 3 天（72 小时）A100 预算对比：`large` 中期单样本前向约 36 GFLOP，72 小时最多只能跑约 1,700 次更新（约 1.1 亿决策），不到 `--ent-updates 3000` 的一半，比参照系 AlphaDefect（约 2,000 万参数、2.6 万～5.4 万次更新）少一个数量级以上；`medium`（宽 512，8+8 层，69.4M）容量仍是 AlphaDefect 的 3.5 倍，单样本算力降约 3.2 倍，5090 上活跃显存峰值仅约 4 GiB，72 小时 A100 可完成约 **3,400 次更新（约 2.2 亿决策）**。
+- **用户拍板**：保留 `large` 配置，**将主力重心切到 `medium`（69.4M，学习率 4.5e-5）**，并在全链路关键代码补齐清晰中文注释。
+
+**修复项**：
+1. **显存碎片与系统内存溢出防护**（`ppo.py`、`evaluate.py`、`net.py`）：
+   - Linux/WSL2 启动时默认设 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`；
+   - CUDA 上启用 `--max-vram-frac 0.92`（`torch.cuda.set_per_process_memory_fraction`），触及物理显存 92% 时强制 PyTorch 回收自身缓存块，绝不触发 Windows 静默借用系统内存；
+   - `collate(..., pad_to=16, pin_memory=...)` 将序列长度 `M`、`K` 向上对齐到 16 的倍数（纯局外 `K=1` 封顶 8），候选数 `C` 保持精确值，消除碎片并对齐注意力内核步幅；
+   - `self.ema` 移至 CPU 内存（直接省下 0.26～0.81 GiB 显存）。
+2. **分桶切块与水晶球高候选数保护**（`ppo.py`、`evaluate.py`）：
+   - `entity_lengths` 扩展为 `[M, K, C]` 三列；`microbatches` 先把局外决策（`K=0`）和战斗决策分开，战斗内按 `K // 16` 分桶，并把候选动作数 `C` 计入 `micro_tokens` / `infer_tokens` 宽度上限，遇到水晶球（200+ 候选）或后期大牌组时在采样推理和反向传播两端都自动缩小块行数；
+   - `--bench` 改为按真实排序与 `micro_tokens` 测速，不再创建空的 `runs/bench` 目录，并新增合成第三幕高压局面（`M=192, K=64, C=64`）提前检验后期显存。
+3. **GPU 与采样吞吐优化**（`net.py`、`ppo.py`、`parity/semantic.py`、`parity/action_contract.py`、`public_obs.py`）：
+   - CUDA 开启 TF32（`allow_tf32=True`、`float32_matmul_precision="high"`），让保留在 FP32 的输入投影和动作打分头走 Tensor Core；
+   - BF16 `autocast` 下让 Transformer 编码器/解码器残差流与交叉注意力记忆保持 BF16（小 MLP 头仍走精确 FP32），节省约 25%–30% 激活显存；
+   - `_embed` 按局外/战斗拆分只跑对应投影层，不再两边全算再丢一半；训练/采样/评估默认 `need_aux=False` 跳过未使用的辅助头；`self.pool` 设 `need_weights=False`；
+   - `learn()` 去掉每个 microbatch 5 次 `.item()` GPU 同步（改为在 GPU 上按块权重累加，每个 minibatch 只同步 1 次，同时修正末尾小块拉偏 minibatch 平均 KL 的问题）；
+   - 采样端：去掉 WSL2 `/mnt/c` 下每步 4 次磁盘 `stat()`（默认目录常驻内存缓存）；`from_simulator` / `step_simulator` 复用同一次 `public_model_state(rc)`，并将 `simulator_choice_keys` 提到合法动作循环外（35 张牌组选牌界面不再重复导出 35 次 C++ 状态）；缓存 pybind11 枚举名表。
+4. **强化学习正确性修复**（`rollout.py`、`ppo.py`、`evaluate.py`）：
+   - **跨局边界锁定**（`rollout.py`）：一局刚结束（`done=True`）自动重开下一局并快进单候选开局步时，锁定上一局终步的 `reward`、`info`、`boot`，防止新局开局步（或首步异常）覆盖上一局统计或污染终局奖励；
+   - **PopArt 价值头平滑缩放**（`ppo.py`）：`ValueNorm` 更新均值/标准差时同步缩放 `value_head[-1]`（及 `hidden_value[-1]`）的权重和偏置，消除统计量跳变引起的虚假价值误差尖峰；
+   - **EMA 改为按更新步数平滑**（`--ema-updates 50`，第 1 次更新直接覆盖随机初值），不再受墙钟卡顿或休眠影响；
+   - **A100 预设微调**：`workers` 同时读取 Linux 容器 cgroup CPU 配额并封顶 16，`games=16`（最多 256 局并发，保证每次更新每局至少采够 256 步，不切碎两层 GAE），`micro_tokens=24000`（兼容 40 GB 与 80 GB A100）；
+   - `evaluate.py` 统计按遭遇分类的死亡数时排除 `noncombat` 事件死亡，并转成可读遭遇名。
+
+**验证（本机 CPU）**：`train/tests` 111 通过 + 1 跳过（新增跨局边界锁定、三列分桶与高候选截断、`pad_to=16` 等价性、PopArt 预测不变性、步数制 EMA、`--bench` 高压测速 6 项单测），`parity/tests` 全部通过。模拟器规则与 `spire.public/1` 编码逐位未改。GPU 实测速度与显存待按更新后的 `docs/runbook.md` 第 2–3 步在 5090 上验证。
+
+
+## 62. 全部事件与先古选项公开物品/数值观察补齐、8 位先古统一遗物直连、药水战斗内外确认（2026-11-29，America/Los_Angeles；`FEATURE_VERSION=13`，模拟器规则 `v31` 不变）
+
+**为什么**：第 61 节后逐屏检查观察空间时，用户指出两点并要求确认一点：
+1. **药水动作端到端确认**：确认模型在战斗内、战斗外都具备使用药水（`use_potion`）与丢弃药水（`discard_potion`）的能力。
+2. **先古遗物统一走 `neow_relic` 直连遗物实体**：之前只有第 1 幕 `NEOW` 走 `neow_relic`（`cand_t1` 指向遗物实体 `kind=8`），第 2/3 幕其余 7 位先古（`DARV`、`OROBAS`、`PAEL`、`TEZCATARA`、`NONUPEIPE`、`TANX`、`VAKUU`）走通用 `event_option`，没直接挂遗物嵌入。
+3. **补齐全部事件选项在原生界面公开显示的动态/静态物品与数值**：原来事件选项只编码 `optionKey` 字符串，像 `WelcomeToWongos` 橱窗稀有遗物、`SlipperyBridge` 指定丢弃的牌组牌、`RelicTrader` 以旧换新的一对遗物、`RanwidTheElder` / `StoneOfAllTime` 指定消耗的药水与旧遗物、`DustyTome` 附带的升级远古牌等，原生界面文字和 HoverTip 都明确显示了具体物品名，但观察里看不到。
+
+**核对与改动**：
+1. **药水战斗内外能力确认（无需改模拟器规则，新增单测锁定）**：
+   - 核对 `sim/src/run.cpp`（`use_potion_out_of_combat`、`append_potions`）、`parity/action_contract.py` 与 `public_obs.py`：战斗内全部可用药水暴露 `use_potion`（单体药水 `cand_t1` 指药水槽实体 `kind=24`、`cand_t2` 指目标敌人 `kind=22`）和 `discard_potion`；战斗外（地图、商店、奖励、休息点、允许动药水的事件等）5 种原生 `AnyTime` 药水（`FruitJuice`、`BloodPotion`、`EntropicBrew`、`Ambergris`、`FoulPotion` 商店内）暴露 `use_potion`，全部非空槽位暴露 `discard_potion`（`cand_t1` 指药水槽 `kind=4`）；原生 `CanUseOrRemovePotions=false` 的 3 个事件（`RanwidTheElder`、`StoneOfAllTime`、`TheFutureOfPotions`）按原生锁住药水操作。
+2. **8 位先古统一走 `neow` / `neow_relic` / `neow_proceed` 直连遗物实体**（`parity/action_contract.py`、`public_obs.py`、`play_cli.py`）：
+   - `ANCIENT_EVENTS` 覆盖全部 8 位先古；`native_screen` 与 `simulator_screen`（仅在无 `card_grid` 与无 `event_card_selection` 挂起选牌时）统一归入 `"neow"`，3 个遗物选项一律生成 `neow_relic(RELIC_KEY)`，`cand_t1` 直接指向对应的 `RELIC` 实体（`kind=8`），结束页统一走 `neow_proceed`；
+   - 对照先古遗物源码，补齐 4 件带本局动态副产物的先古遗物提示并挂上 `cand_t2`：`DARV` 的 `DUSTY_TOME`（`cand_t2` 指向升级后的具体远古牌实体 `kind=7`）、`OROBAS` 的 `SEA_GLASS`（5 职业卡池 one-hot）、`TOUCH_OF_OROBAS`（`cand_t2` 指向升级目标遗物 `RELIC.BLACK_BLOOD`，铁甲固定为黑血；若无初始遗物则为 `Circlet`）、`ARCHAIC_TOOTH`（`cand_t2` 指向变形结果牌 `CARD.BREAK`）。
+3. **对照全部 65 个原生事件/先古 C# 源码，补齐动态与静态选项提示（`FEATURE_VERSION=13`）**：
+   - **修 `WOOD_CARVINGS` 首屏选项顺序与结束页映射错位**（真 bug）：原生 `WoodCarvings.cs` 因先用局部变量构造 `SNAKE` 再返回 `{ Bird, eventOption, Torus }`，实际按钮顺序是 `0=BIRD`（变 `Peck`）、`1=SNAKE`（附魔 `Slither`）、`2=TORUS`（变 `ToricToughness`），模拟器 `events.cpp` 顺序正确，但 `parity/event_contract.py` 和 `sim/bindings/event_contract.inc` 之前写反成了 `SNAKE, BIRD`；同时复核全部 51 个 `INITIAL_OPTIONS`，仅此一处颠倒，已两边同步修正。
+   - **模拟器导出**（`sim/bindings/public_view.inc` 新增 `public_event_options`）：导出本局随机掷出并在选项上公开展示的动态物品与动态金血数值（`WelcomeToWongos` 橱窗稀有遗物、`SlipperyBridge` 失去的具体牌组牌与递增掉血、`RelicTrader` 顶/中/底三组新旧遗物、`RanwidTheElder` 指定药水槽与旧遗物、`StoneOfAllTime` 举石喝掉的药水槽，以及 `AbyssalBaths`、`CrystalSphere`、`DenseVegetation`、`JungleMazeAdventure`、`LostWisp`、`LuminousChoir`、`SunkenStatue`、`SunkenTreasury`、`ThisOrThat`、`WhisperingHollow`、`TabletOfTruth` 的动态金币/血量/最大血量变化）。点击后才掷骰的盲抽选项（`WelcomeToWongos` 特价筐与神秘箱、`DollRoom` 首屏随机抽、`TrashHeap` 等）严格按 NoSL 不导出隐藏结果。
+   - **原生无界面宿主同步**（`parity/host-src/NativeGameScreens.cs`）：新增 `DescribeEventOptionHint` 并在事件 `Decision` 标记 `hasOptionHints = true`；`parity/compare.py` 对旧录制（`legacy_capture=True`）自动回退静态提示并标注未覆盖项，保持 `PARITY0001` 31 步对拍 100% 兼容。
+   - **共享编码**（`train/spire_rl/public_obs.py`）：新增 `_STATIC_EVENT_OPTIONS` 覆盖全部事件的固定遗物、卡牌、药水、附魔与固定金血变化，与后端导出的动态 `eventOptions` 合并校验后，把对应物品实体直接挂在候选动作的 `(cand_t1, cand_t2)` 上（单物品时 `t1` 指物品、`t2` 保留事件实体；双物品如 `RelicTrader` 时 `t1` 指获得遗物、`t2` 指失去的已有遗物 `kind=3`；消耗自身药水槽时 `t1` 直接指药水槽实体 `kind=4`），并在候选数值行空闲尾部 `cand_num[523..536]` 写入获得/失去标志、缩放后金币/血量/最大血量变化、附魔与五职业池 one-hot（全部满足 `|x| <= 6`）。`play_cli.py` 同步显示先古名字与事件选项提示物品。
+
+**验证**：重新编译 C++ 扩展并跑 `sim/build.py --test` **65/65 全部通过**；Python `train/tests` **114 通过 + 1 跳过**（新增 8 位先古直连与动态副产物单测、动态/静态事件连线与 NoSL/有界单测、战斗内外药水使用/丢弃与事件锁单测），`parity/tests` **93 项全部通过**（含 `PARITY0001` 32 个决策点完整回放）。原生宿主 C# 代码待上线原生客户端前在有游戏的机器上编译实跑。
+
+**同日补充（训练机器与手册精简）**：用户决定不再使用 A100，改用本地免费 24 GB 笔记本 5090 与 Google AI Pro 订阅自带的 Colab L4（24 GB，Ada 架构支持 BF16 + TF32；排除无硬件 BF16 的 T4）。`ppo.py` 新增 `--machine l4` 预设（`min(12, CPU-2) × 16` 局，`micro=128, micro_tokens=16000`），并将 `docs/runbook.md` 精简重写为“5090 编译检查 → 测速 → 5090 训练 → Colab L4 挂载云盘训练 → 三种续训场景”。

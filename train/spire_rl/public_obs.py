@@ -23,7 +23,8 @@ from . import public_tactics as tactics
 
 SCHEMA_ID = "spire.public/1"
 # Derived feature layout (public_derived.py); bump on any change. Checkpoints record it.
-FEATURE_VERSION = 12  # 12: every numeric input bounded (squash; lengths / their caps; Waterfall Giant HP 999999999 was 5e6), DEVLOG 50; 11: channeled orbs (player row 107..178), A4 counts their turn-end passives; 10: A2 advances the rat summon cooldown, A4 drops enemies killed by Poison first; 9: B player-side resolution + HP lost during the play (col 522)
+# 13: 全部 8 位先古统一走 neow_relic 直连遗物实体；补全全部事件/先古选项在界面上公开显示的动态/静态物品与数值（cand_t1/t2 + cand_num[523..536]）
+FEATURE_VERSION = 13  # 13: Ancient relic direct routing + event option visible items/deltas; 12: every numeric input bounded (DEVLOG 50); 11: channeled orbs; 10: A2/A4 fixes; 9: B player-side resolution
 _CATALOG = json.loads(Path(__file__).with_name("public_catalog.json").read_text())
 CATALOG_SHA256 = hashlib.sha256(Path(__file__).with_name("public_catalog.json").read_bytes()).hexdigest()
 _MODELS = _CATALOG["models"]
@@ -46,6 +47,106 @@ def _sq(x, scale):
     a = abs(v)
     return v if a <= 1.0 else math.copysign(min(1.0 + math.log(a), SQUASH_CAP), v)
 B_OFFSET = 512
+EVENT_HINT_OFFSET = 523  # 523..536（共 14 列，位于 CAND_NUM=544 尾部空闲区）：事件/先古选项公开物品角色、金血变化、附魔与职业池
+_CHARACTER_POOLS = ("IRONCLAD", "SILENT", "DEFECT", "NECROBINDER", "REGENT")
+
+# 原生 v0.111.0 全部固定事件选项在文字/悬浮提示里明确写出的物品与金血增减（动态随机项由 C++/C# eventOptions 导出并与本表合并）
+_STATIC_EVENT_OPTIONS: dict[str, dict[str, Any]] = {
+    # 遗物类事件选项
+    "HUNGRY_FOR_MUSHROOMS.pages.INITIAL.options.BIG_MUSHROOM": {"relic": "RELIC.BIG_MUSHROOM"},
+    "HUNGRY_FOR_MUSHROOMS.pages.INITIAL.options.FRAGRANT_MUSHROOM": {"relic": "RELIC.FRAGRANT_MUSHROOM", "hpDelta": -15},
+    "TEA_MASTER.pages.INITIAL.options.BONE_TEA": {"relic": "RELIC.BONE_TEA", "goldDelta": -50},
+    "TEA_MASTER.pages.INITIAL.options.EMBER_TEA": {"relic": "RELIC.EMBER_TEA", "goldDelta": -150},
+    "TEA_MASTER.pages.INITIAL.options.TEA_OF_DISCOURTESY": {"relic": "RELIC.TEA_OF_DISCOURTESY"},
+    "WELCOME_TO_WONGOS.pages.INITIAL.options.BARGAIN_BIN": {"goldDelta": -100},
+    "WELCOME_TO_WONGOS.pages.INITIAL.options.MYSTERY_BOX": {"relic": "RELIC.WONGOS_MYSTERY_TICKET", "goldDelta": -300},
+    "SUNKEN_STATUE.pages.INITIAL.options.GRAB_SWORD": {"relic": "RELIC.SWORD_OF_STONE"},
+    "ROOM_FULL_OF_CHEESE.pages.INITIAL.options.SEARCH": {"relic": "RELIC.CHOSEN_CHEESE", "hpDelta": -14},
+    "ROUND_TEA_PARTY.pages.INITIAL.options.ENJOY_TEA": {"relic": "RELIC.ROYAL_POISON"},
+    "ROUND_TEA_PARTY.pages.INITIAL.options.PICK_FIGHT": {"hpDelta": -11},
+    "DROWNING_BEACON.pages.INITIAL.options.BOTTLE": {"potion": "POTION.GLOWWATER_POTION"},
+    "DROWNING_BEACON.pages.INITIAL.options.CLIMB": {"relic": "RELIC.FRESNEL_LENS", "maxHpDelta": -13},
+    "GRAVE_OF_THE_FORGOTTEN.pages.INITIAL.options.CONFRONT": {"cardId": "CARD.DECAY", "enchantment": "ENCHANTMENT.SOULS_POWER"},
+    "GRAVE_OF_THE_FORGOTTEN.pages.INITIAL.options.ACCEPT": {"relic": "RELIC.FORGOTTEN_SOUL"},
+    "LOST_WISP.pages.INITIAL.options.CLAIM": {"relic": "RELIC.LOST_WISP", "cardId": "CARD.DECAY"},
+    "COLOSSAL_FLOWER.pages.INITIAL.options.EXTRACT_CURRENT_PRIZE_1": {"goldDelta": 35},
+    "COLOSSAL_FLOWER.pages.INITIAL.options.REACH_DEEPER_1": {"hpDelta": -5},
+    "COLOSSAL_FLOWER.pages.REACH_DEEPER_1.options.EXTRACT_CURRENT_PRIZE_2": {"goldDelta": 75},
+    "COLOSSAL_FLOWER.pages.REACH_DEEPER_1.options.REACH_DEEPER_2": {"hpDelta": -6},
+    "COLOSSAL_FLOWER.pages.REACH_DEEPER_2.options.EXTRACT_INSTEAD": {"goldDelta": 135},
+    "COLOSSAL_FLOWER.pages.REACH_DEEPER_2.options.POLLINOUS_CORE": {"relic": "RELIC.POLLINOUS_CORE", "hpDelta": -7},
+    "WAR_HISTORIAN_REPY.pages.INITIAL.options.UNLOCK_CAGE": {"relic": "RELIC.HISTORY_COURSE", "cardId": "CARD.LANTERN_KEY", "loseCard": True},
+    "WAR_HISTORIAN_REPY.pages.INITIAL.options.UNLOCK_CHEST": {"cardId": "CARD.LANTERN_KEY", "loseCard": True},
+    # 卡牌/诅咒类事件选项
+    "AMALGAMATOR.pages.INITIAL.options.COMBINE_STRIKES": {"cardId": "CARD.ULTIMATE_STRIKE"},
+    "AMALGAMATOR.pages.INITIAL.options.COMBINE_DEFENDS": {"cardId": "CARD.ULTIMATE_DEFEND"},
+    "BUGSLAYER.pages.INITIAL.options.EXTERMINATION": {"cardId": "CARD.EXTERMINATE"},
+    "BUGSLAYER.pages.INITIAL.options.SQUASH": {"cardId": "CARD.SQUASH"},
+    "BYRDONIS_NEST.pages.INITIAL.options.EAT": {"maxHpDelta": 7},
+    "BYRDONIS_NEST.pages.INITIAL.options.TAKE": {"cardId": "CARD.BYRDONIS_EGG"},
+    "CRYSTAL_SPHERE.pages.INITIAL.options.PAYMENT_PLAN": {"cardId": "CARD.DEBT"},
+    "ENDLESS_CONVEYOR.pages.ALL.options.CAVIAR": {"goldDelta": -40, "maxHpDelta": 4},
+    "ENDLESS_CONVEYOR.pages.ALL.options.CLAM_ROLL": {"goldDelta": -40, "hpDelta": 10},
+    "ENDLESS_CONVEYOR.pages.ALL.options.GOLDEN_FYSH": {"goldDelta": 75},
+    "ENDLESS_CONVEYOR.pages.ALL.options.SEAPUNK_SALAD": {"goldDelta": -40, "cardId": "CARD.FEEDING_FRENZY"},
+    "ENDLESS_CONVEYOR.pages.ALL.options.SPICY_SNAPPY": {"goldDelta": -40},
+    "ENDLESS_CONVEYOR.pages.ALL.options.JELLY_LIVER": {"goldDelta": -40},
+    "ENDLESS_CONVEYOR.pages.ALL.options.FRIED_EEL": {"goldDelta": -40},
+    "ENDLESS_CONVEYOR.pages.ALL.options.SUSPICIOUS_CONDIMENT": {"goldDelta": -40},
+    "FIELD_OF_MAN_SIZED_HOLES.pages.INITIAL.options.RESIST": {"goldDelta": 75, "cardId": "CARD.NORMALITY"},
+    "FIELD_OF_MAN_SIZED_HOLES.pages.INITIAL.options.ENTER_YOUR_HOLE": {"enchantment": "ENCHANTMENT.PERFECT_FIT"},
+    "LUMINOUS_CHOIR.pages.INITIAL.options.REACH_INTO_THE_FLESH": {"cardId": "CARD.SPORE_MIND"},
+    "PUNCH_OFF.pages.INITIAL.options.NAB": {"cardId": "CARD.INJURY"},
+    "REFLECTIONS.pages.INITIAL.options.SHATTER": {"cardId": "CARD.BAD_LUCK"},
+    "SPIRIT_GRAFTER.pages.INITIAL.options.LET_IT_IN": {"cardId": "CARD.METAMORPHOSIS", "hpDelta": 25},
+    "SPIRIT_GRAFTER.pages.INITIAL.options.REJECTION": {"hpDelta": -10},
+    "SUNKEN_TREASURY.pages.INITIAL.options.SECOND_CHEST": {"cardId": "CARD.GREED"},
+    "THE_LEGENDS_WERE_TRUE.pages.INITIAL.options.NAB_THE_MAP": {"cardId": "CARD.SPOILS_MAP"},
+    "THE_LEGENDS_WERE_TRUE.pages.INITIAL.options.SLOWLY_FIND_AN_EXIT": {"hpDelta": -8},
+    "THIS_OR_THAT.pages.INITIAL.options.ORNATE": {"cardId": "CARD.CLUMSY"},
+    "TRIAL.pages.MERCHANT.options.GUILTY": {"cardId": "CARD.REGRET"},
+    "TRIAL.pages.MERCHANT.options.INNOCENT": {"cardId": "CARD.SHAME"},
+    "TRIAL.pages.NOBLE.options.GUILTY": {"hpDelta": 10},
+    "TRIAL.pages.NOBLE.options.INNOCENT": {"cardId": "CARD.REGRET", "goldDelta": 300},
+    "TRIAL.pages.NONDESCRIPT.options.GUILTY": {"cardId": "CARD.DOUBT"},
+    "TRIAL.pages.NONDESCRIPT.options.INNOCENT": {"cardId": "CARD.DOUBT"},
+    "UNREST_SITE.pages.INITIAL.options.REST": {"cardId": "CARD.POOR_SLEEP"},
+    "UNREST_SITE.pages.INITIAL.options.KILL": {"maxHpDelta": -8},
+    "WELLSPRING.pages.INITIAL.options.BATHE": {"cardId": "CARD.GUILTY"},
+    "WOOD_CARVINGS.pages.INITIAL.options.BIRD": {"cardId": "CARD.PECK"},
+    "WOOD_CARVINGS.pages.INITIAL.options.SNAKE": {"enchantment": "ENCHANTMENT.SLITHER"},
+    "WOOD_CARVINGS.pages.INITIAL.options.TORUS": {"cardId": "CARD.TORIC_TOUGHNESS"},
+    "ZEN_WEAVER.pages.INITIAL.options.BREATHING_TECHNIQUES": {"cardId": "CARD.ENLIGHTENMENT", "goldDelta": -50},
+    "ZEN_WEAVER.pages.INITIAL.options.EMOTIONAL_AWARENESS": {"goldDelta": -125},
+    "ZEN_WEAVER.pages.INITIAL.options.ARACHNID_ACUPUNCTURE": {"goldDelta": -250},
+    # 药水/附魔/纯金血固定项
+    "POTION_COURIER.pages.INITIAL.options.GRAB_POTIONS": {"potion": "POTION.FOUL_POTION"},
+    "SAPPHIRE_SEED.pages.INITIAL.options.EAT": {"hpDelta": 9},
+    "SAPPHIRE_SEED.pages.INITIAL.options.PLANT": {"enchantment": "ENCHANTMENT.SOWN"},
+    "SELF_HELP_BOOK.pages.INITIAL.options.READ_THE_BACK": {"enchantment": "ENCHANTMENT.SHARP"},
+    "SELF_HELP_BOOK.pages.INITIAL.options.READ_PASSAGE": {"enchantment": "ENCHANTMENT.NIMBLE"},
+    "SELF_HELP_BOOK.pages.INITIAL.options.READ_ENTIRE_BOOK": {"enchantment": "ENCHANTMENT.SWIFT"},
+    "SPIRALING_WHIRLPOOL.pages.INITIAL.options.OBSERVE": {"enchantment": "ENCHANTMENT.SPIRAL"},
+    "STONE_OF_ALL_TIME.pages.INITIAL.options.PUSH": {"enchantment": "ENCHANTMENT.VIGOROUS", "hpDelta": -6},
+    "SYMBIOTE.pages.INITIAL.options.APPROACH": {"enchantment": "ENCHANTMENT.CORRUPTED"},
+    "WATERLOGGED_SCRIPTORIUM.pages.INITIAL.options.BLOODY_INK": {"maxHpDelta": 6},
+    "WATERLOGGED_SCRIPTORIUM.pages.INITIAL.options.TENTACLE_QUILL": {"enchantment": "ENCHANTMENT.STEADY", "goldDelta": -55},
+    "WATERLOGGED_SCRIPTORIUM.pages.INITIAL.options.PRICKLY_SPONGE": {"enchantment": "ENCHANTMENT.STEADY", "goldDelta": -99},
+    "BRAIN_LEECH.pages.INITIAL.options.RIP": {"hpDelta": -5},
+    "MORPHIC_GROVE.pages.INITIAL.options.LONER": {"maxHpDelta": 5},
+    "RANWID_THE_ELDER.pages.INITIAL.options.GOLD": {"goldDelta": -100},
+    "THE_LANTERN_KEY.pages.INITIAL.options.RETURN_THE_KEY": {"goldDelta": 100},
+    "TRASH_HEAP.pages.INITIAL.options.DIVE_IN": {"hpDelta": -8},
+    "TRASH_HEAP.pages.INITIAL.options.GRAB": {"goldDelta": 100},
+    "WHISPERING_HOLLOW.pages.INITIAL.options.HUG": {"hpDelta": -9},
+    "DOLL_ROOM.pages.INITIAL.options.TAKE_SOME_TIME": {"hpDelta": -5},
+    "DOLL_ROOM.pages.INITIAL.options.EXAMINE": {"hpDelta": -15},
+    "TABLET_OF_TRUTH.pages.INITIAL.options.DECIPHER_1": {"maxHpDelta": -3},
+    "TABLET_OF_TRUTH.pages.INITIAL.options.SMASH": {"hpDelta": 20},
+    "TABLET_OF_TRUTH.pages.DECIPHER_1.options.DECIPHER": {"maxHpDelta": -6},
+    "TABLET_OF_TRUTH.pages.DECIPHER_2.options.DECIPHER": {"maxHpDelta": -12},
+    "TABLET_OF_TRUTH.pages.DECIPHER_3.options.DECIPHER": {"maxHpDelta": -24},
+}
 # Stable, semantic actions shared by both transports. New choices append here.
 ACTION_KINDS = (
     "neow_relic", "neow_proceed", "move", "play", "end_turn", "use_potion", "discard_potion",
@@ -441,7 +542,94 @@ def _common(raw, projection, source, legacy_capture=False):
     # Semantic action ordering is public and reproducible; transport ordering
     # and native GUIDs are deliberately irrelevant.
     actions = tuple(sorted(projection.actions, key=lambda action: repr(action.key)))
+    raw_ev_opts = raw.get("eventOptions")
+    if raw_ev_opts is None:
+        if not legacy_capture and projection.screen in ("event", "neow"):
+            raise ObservationCoverageError(source + ".eventOptions: missing public event option hints")
+        raw_ev_opts = {}
+    result["eventOptions"] = _resolve_event_options(raw_ev_opts, actions, source)
     return PublicState(result, actions, source)
+
+
+def _resolve_event_options(raw_opts: dict, actions: tuple, source: str) -> dict[str, dict[str, Any]]:
+    """合并固定事件表（_STATIC_EVENT_OPTIONS / optionKey 解析）与后端导出的本局动态事件物品（raw_opts），
+    统一校验所有物品模型 ID、卡牌结构与数值类型，供编码器直接把实体指针挂到对应候选动作上。"""
+    resolved: dict[str, dict[str, Any]] = {}
+    for action in actions:
+        kind, args = action.key.kind, action.key.args
+        if kind == "neow_relic":
+            opt_key = "RELIC." + args[0]
+        elif kind == "event_option":
+            opt_key = args[1]
+        else:
+            continue
+        merged: dict[str, Any] = {}
+        if opt_key in _STATIC_EVENT_OPTIONS:
+            merged.update(_STATIC_EVENT_OPTIONS[opt_key])
+        # 从结构化 optionKey 中提取动态公开物品（玩偶房揭晓的遗物、药水未来的槽位与药水、多彩哲学家的职业池）
+        if opt_key.startswith("DOLL_ROOM.choice.RELIC."):
+            merged["relic"] = "RELIC." + opt_key.split("DOLL_ROOM.choice.RELIC.", 1)[1]
+        elif opt_key.startswith("THE_FUTURE_OF_POTIONS.pages.INITIAL.options.POTION@"):
+            rest = opt_key.split("@", 1)[1]
+            slot_s, pot_prefix, pot_rest = rest.split(":", 2)
+            merged.update(potionSlot=int(slot_s), potion=f"{pot_prefix}", losePotion=True)
+            if not pot_prefix.startswith("POTION."):
+                merged["potion"] = f"{pot_prefix}.{pot_rest.split(':', 1)[0]}"
+        elif opt_key.startswith("COLORFUL_PHILOSOPHERS.pages.INITIAL.options."):
+            pool_name = opt_key.rsplit(".", 1)[1]
+            if pool_name in _CHARACTER_POOLS:
+                merged["characterPool"] = pool_name
+        if opt_key in raw_opts and isinstance(raw_opts[opt_key], dict):
+            for k, v in raw_opts[opt_key].items():
+                if v is not None:
+                    merged[k] = v
+        if not merged:
+            continue
+        path = f"{source}.eventOptions[{opt_key!r}]"
+        card_obj = None
+        if merged.get("card") is not None:
+            card_obj = _card(merged["card"], source, path + ".card")
+            card_obj["pile"] = "offer"
+            card_obj["position"] = -1
+        card_id = merged.get("cardId")
+        if card_id is not None:
+            if source == "simulator":
+                card_id = _CATALOG["simCardIds"].get(card_id, card_id)
+            model(card_id, "CARD", path + ".cardId")
+        relic_id = merged.get("relic")
+        if relic_id is not None:
+            model(relic_id, "RELIC", path + ".relic")
+        lose_relic_id = merged.get("loseRelic")
+        if lose_relic_id is not None:
+            model(lose_relic_id, "RELIC", path + ".loseRelic")
+        potion_id = merged.get("potion")
+        if potion_id is not None:
+            model(potion_id, "POTION", path + ".potion")
+        ench_id = merged.get("enchantment")
+        if ench_id is not None:
+            model(ench_id, "ENCHANTMENT", path + ".enchantment")
+        pool_id = merged.get("characterPool")
+        if pool_id is not None and pool_id not in _CHARACTER_POOLS:
+            raise ObservationCoverageError(f"{path}.characterPool: unknown pool {pool_id!r}")
+        pot_slot = merged.get("potionSlot")
+        if pot_slot is not None:
+            pot_slot = int(number(pot_slot, path + ".potionSlot"))
+        resolved[opt_key] = {
+            "relic": relic_id,
+            "loseRelic": lose_relic_id,
+            "card": card_obj,
+            "cardId": None if card_obj is not None else card_id,
+            "loseCard": bool(merged.get("loseCard", False)),
+            "potion": potion_id,
+            "potionSlot": pot_slot,
+            "losePotion": bool(merged.get("losePotion", False)),
+            "enchantment": ench_id,
+            "characterPool": pool_id,
+            "goldDelta": int(number(merged.get("goldDelta", 0), path + ".goldDelta")),
+            "hpDelta": int(number(merged.get("hpDelta", 0), path + ".hpDelta")),
+            "maxHpDelta": int(number(merged.get("maxHpDelta", 0), path + ".maxHpDelta")),
+        }
+    return resolved
 
 
 def _powers(rows, source, path):
@@ -493,10 +681,22 @@ def from_native(frame, projection=None, legacy_capture=False):
             if card is not None and card.get("transportId") not in seen:
                 seen.add(card.get("transportId"))
                 choices.append(dict(card, price=metadata.get("cost", -1)))
+    event_options = {}
+    for action in frame.get("actions", ()):
+        metadata = action.get("metadata") or {}
+        hint = metadata.get("optionHint")
+        if isinstance(hint, dict):
+            opt_key = action.get("optionModelId") or metadata.get("optionKey")
+            if opt_key:
+                event_options[opt_key] = dict(hint)
     raw["choices"] = choices
     raw["offers"] = offers
     raw["board"] = decision.get("board")
     raw["eventPage"] = decision.get("pageKey") if projection.screen in ("event","neow") else None
+    if projection.screen in ("event", "neow"):
+        raw["eventOptions"] = event_options if decision.get("hasOptionHints") else None
+    else:
+        raw["eventOptions"] = {}
     raw["decision"] = None
     if "minSelect" in decision or "maxSelect" in decision:
         raw["decision"] = {key: need(decision, key, "native.decision") for key in
@@ -512,13 +712,14 @@ def from_native(frame, projection=None, legacy_capture=False):
 
 def from_simulator(rc, projection=None):
     from .sim import sim
-    if projection is None:
-        from parity.semantic import project_simulator
-        projection = project_simulator(rc, sim)
     if not hasattr(sim, "public_model_state"):
         raise ObservationCoverageError("simulator: rebuild extension with public_model_state binding")
-    raw=sim.public_model_state(rc)
-    raw["eventPage"]=sim.event_page_key(rc) if projection.screen in ("event","neow") else None
+    # 只调用一次 C++ public_model_state(rc)，同时供动作投影（选牌指纹）和公开状态构造复用
+    raw = sim.public_model_state(rc)
+    if projection is None:
+        from parity.semantic import project_simulator
+        projection = project_simulator(rc, sim, public_model=raw)
+    raw["eventPage"] = sim.event_page_key(rc) if projection.screen in ("event", "neow") else None
     return _common(raw, projection, "simulator")
 
 
@@ -604,6 +805,26 @@ SERVICES = 6
 _ROW_BLOCK = 64
 
 
+def _fill_event_hint(values: np.ndarray, opt: dict[str, Any], *, has_item: bool, loss1: bool,
+                     has_second: bool, loss2: bool) -> None:
+    """把事件/先古选项在界面上公开显示的物品角色、金血变化、附魔和职业池写入候选向量尾部 [523..536]，
+    所有数值严格压缩在 [-6, 6] 之内。"""
+    base = EVENT_HINT_OFFSET
+    values[base] = 1.0
+    values[base + 1] = float(has_item and not loss1)   # t1 为获得/变形目标物品
+    values[base + 2] = float(has_item and loss1)       # t1 为失去/消耗的物品（如丢牌、喝药、献祭遗物）
+    values[base + 3] = float(has_second and loss2)     # t2 为失去/消耗的物品（如遗物商人交出的旧遗物）
+    values[base + 4] = _sq(opt["goldDelta"], 100)
+    values[base + 5] = _sq(opt["hpDelta"], 20)
+    values[base + 6] = _sq(opt["maxHpDelta"], 10)
+    if opt["enchantment"] is not None:
+        ename = opt["enchantment"].split(".", 1)[1]
+        values[base + 7] = 1.0
+        values[base + 8] = ENCHANTMENTS.index(ename) / 32.0
+    if opt["characterPool"] is not None:
+        values[base + 9 + _CHARACTER_POOLS.index(opt["characterPool"])] = 1.0
+
+
 def encode(state: PublicState) -> UObs:
     """Encode simulator/native PublicState with one numeric layout and action mask."""
     f = state.facts
@@ -664,9 +885,11 @@ def encode(state: PublicState) -> UObs:
     for card in f["cards"]:
         if card["pile"] == "deck": add_card(card)
     choice_refs = [add_card(card) for card in f["choices"]]
+    owned_relic_refs = {}
     for relic in f["relics"]:
-        add(3, relic["modelId"], [relic["position"] / 64, relic["wax"], relic["melted"], relic["counterVisible"],
+        r_idx, _ = add(3, relic["modelId"], [relic["position"] / 64, relic["wax"], relic["melted"], relic["counterVisible"],
             _sq(relic["counter"], 10), ("Normal", "Active", "Disabled").index(relic["status"])])
+        owned_relic_refs.setdefault(relic["modelId"], r_idx)
     map_refs = {}
     routes = derived.route_summary(f["map"])  # A5
     for point in f["map"]:
@@ -723,6 +946,19 @@ def encode(state: PublicState) -> UObs:
             ident = "EVENT." + action.key.args[0]
             model(ident, "EVENT", "action.event")
             if ident not in offer_refs: offer_refs[ident] = add(11, ident)[0]
+    # 为事件/先古选项在界面上公开显示的动态与静态物品建立实体（卡牌完整特征行、遗物/药水 ID 嵌入），供候选动作直接连线
+    event_card_refs = {}
+    for opt_key, opt in sorted(f.get("eventOptions", {}).items()):
+        if opt["card"] is not None:
+            event_card_refs[opt_key] = add_card(opt["card"])
+        elif opt["cardId"] is not None and opt["cardId"] not in offer_refs:
+            offer_refs[opt["cardId"]] = add(7, opt["cardId"])[0]
+        if opt["relic"] is not None and opt["relic"] not in offer_refs:
+            offer_refs[opt["relic"]] = add(8, opt["relic"])[0]
+        if opt["loseRelic"] is not None and opt["loseRelic"] not in owned_relic_refs and opt["loseRelic"] not in offer_refs:
+            offer_refs[opt["loseRelic"]] = add(8, opt["loseRelic"])[0]
+        if opt["potion"] is not None and opt["potionSlot"] is None and opt["potion"] not in offer_refs:
+            offer_refs[opt["potion"]] = add(9, opt["potion"])[0]
     n_ctx = len(rows)
     player_row = np.zeros(NUM, np.float32)
     in_combat = f["combat"] is not None
@@ -824,8 +1060,45 @@ def encode(state: PublicState) -> UObs:
             ident = category + "." + args[0]
             if category == "CARD": ident = _CATALOG["simCardIds"].get(ident, ident)
             t1 = offer_refs[ident]
+            # 先古遗物（如 Dusty Tome 附带升级远古牌、Archaic Tooth 变形出 Break、Touch of Orobas 升级成黑血、Sea Glass 指定职业池）
+            if key.kind == "neow_relic":
+                opt = f.get("eventOptions", {}).get(ident)
+                if opt is not None:
+                    if ident in event_card_refs:
+                        t2 = event_card_refs[ident]
+                    elif opt["relic"] is not None:
+                        t2 = offer_refs[opt["relic"]]
+                    _fill_event_hint(values, opt, has_item=True, loss1=False, has_second=(t2 >= 0), loss2=False)
         elif key.kind in ("event_option", "event_proceed"):
-            t1 = offer_refs["EVENT." + args[0]]
+            ev_ref = offer_refs["EVENT." + args[0]]
+            opt = f.get("eventOptions", {}).get(args[1]) if key.kind == "event_option" else None
+            if opt is None:
+                t1 = ev_ref
+            else:
+                # 收集该事件选项明确关联的物品实体（获得遗物、获得/失去卡牌、获得/消耗药水、失去已有遗物）
+                items: list[tuple[int, bool]] = []
+                if opt["relic"] is not None:
+                    items.append((offer_refs[opt["relic"]], False))
+                if args[1] in event_card_refs:
+                    items.append((event_card_refs[args[1]], bool(opt["loseCard"])))
+                elif opt["cardId"] is not None:
+                    items.append((offer_refs[opt["cardId"]], bool(opt["loseCard"])))
+                if opt["potionSlot"] is not None and opt["potionSlot"] in potion_refs:
+                    items.append((potion_refs[opt["potionSlot"]], bool(opt["losePotion"])))
+                elif opt["potion"] is not None:
+                    items.append((offer_refs[opt["potion"]], bool(opt["losePotion"])))
+                if opt["loseRelic"] is not None:
+                    items.append((owned_relic_refs.get(opt["loseRelic"], offer_refs.get(opt["loseRelic"], -1)), True))
+                if len(items) >= 2:
+                    (t1, l1), (t2, l2) = items[0], items[1]
+                    _fill_event_hint(values, opt, has_item=True, loss1=l1, has_second=True, loss2=l2)
+                elif len(items) == 1:
+                    (t1, l1) = items[0]
+                    t2 = ev_ref
+                    _fill_event_hint(values, opt, has_item=True, loss1=l1, has_second=False, loss2=False)
+                else:
+                    t1 = ev_ref
+                    _fill_event_hint(values, opt, has_item=False, loss1=False, has_second=False, loss2=False)
         # Explicit numeric arguments are useful for prices, option/candidate
         # display positions and confirmations. No transport IDs enter this row.
         scalar_args = [x for x in args if isinstance(x, (int, float, bool))]
@@ -893,9 +1166,7 @@ def step_simulator(rc, state: PublicState, index: int):
     """Apply the exact candidate shown to the shared network at this decision."""
     if state.source != "simulator":
         raise ValueError("simulator step requires a simulator PublicState")
-    from parity.semantic import project_simulator
-    from .sim import sim
-    current = from_simulator(rc, project_simulator(rc, sim))
+    current = from_simulator(rc)
     if differences(state, current):
         raise ValueError("stale public policy decision; observe the current state again")
     handle = candidate_handle(state, index)
