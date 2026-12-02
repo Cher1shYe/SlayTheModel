@@ -71,24 +71,30 @@ class Step:
 
 
 class PracticePool:
-    """单个采样进程的赛前快照题库：按 (第几幕, 房间槽位) 独立分桶，合计容量仍为 384 个压缩快照。
+    """单个采样进程的赛前快照题库：按 (第几幕, 房间槽位) 拆成 10 个独立环形桶，总容量 1,584 个压缩快照。
 
-    为什么按幕独立分桶（DEVLOG 64）：
-    从零训练中前期，整局进入第 1 幕的频率是第 2 幕的数倍、第 3 幕的数十倍；若三幕共用同一个先进先出队列，
-    第 1 幕快照会占满 75% 以上席位，并迅速把罕见的第 2 幕 Boss 与第 3 幕双 Boss 快照挤出队列。
-    拆成 10 个独立环形桶后（A10 第 3 幕第 2 场终局 Boss 单独占 ``(2, "boss2")``）：
-    - 低幕打再多场也绝不会挤掉高幕精英、Boss 或终局双 Boss 的残局；
-    - 抽样权重 = 房间权重(1/3/6) × 幕权重(1.0/1.35/1.7) × (0.25 + 近期死亡率 + 近期掉血比)，
-      前期只有第 1 幕时行为不变，打进第 2、3 幕后自动把练习算力集中到卡关的高难战斗。
+    内存解耦与自动达标课程设计（DEVLOG 64）：
+    1. 容量与抽样占比解耦：实测单个 RunContext 经 zlib 压缩后仅约 10～14 KB（纯 CPU 内存、0 显存），
+       每进程扩至 1,584 个快照（6 进程共 9,504 套残局仅占约 115 MB 系统内存）以保留充足的牌组构筑多样性；
+       抽样改为“先按各桶课程权重选桶，再在桶内按遭遇难度抽残局”，大缓冲区只增加牌组多样性，绝不稀释刚打进去的高幕新桶。
+    2. 不截断整局的自动战斗课程：
+       - 60% 整局始终打完整 A10 三幕，避免硬截断分阶段课程造成局外选牌变成“只顾第一幕”的短视构筑；
+       - 40% 练习战中，每个桶权重 = 槽位基准(普通5 / 精英7 / Boss5) × 幕权重(1.0 / 1.2 / 1.4) × 渐进系数 × 桶内平均难度，
+         单场难度 = ``0.05 + 2.0×近期死亡率 + 1.0×近期掉血比``：
+         已接近无伤稳赢的第 1 幕小怪自动退居 ~2.5% 防遗忘占比；尚未达到 99% 低战损高手线的第 1 幕精英继续保留打磨火力；
+         高死亡率的第 2 幕三大精英、第 2 幕 Boss 与第 3 幕双 Boss 自动获得主力练习算力；
+         渐进系数 ``min(1.0, (桶内数量 + 1) / 8)`` 既让刚解锁的首个终局快照立刻获得有效训练，又防止单套绝境牌组独占抽样。
     """
     BUCKET_CAPACITY = {
-        (0, "normal"): 96, (0, "elite"): 32, (0, "boss"): 16,
-        (1, "normal"): 80, (1, "elite"): 32, (1, "boss"): 16,
-        (2, "normal"): 64, (2, "elite"): 16, (2, "boss"): 16, (2, "boss2"): 16,
+        (0, "normal"): 240, (0, "elite"): 160, (0, "boss"):  96,
+        (1, "normal"): 240, (1, "elite"): 200, (1, "boss"):  96,
+        (2, "normal"): 200, (2, "elite"): 160, (2, "boss"):  96, (2, "boss2"): 96,
     }
-    CAPACITY = {"normal": 240, "elite": 80, "boss": 64}     # 各大类总容量（合计 384，与旧版内存占用相同）
-    TYPE_WEIGHT = {"normal": 1.0, "elite": 3.0, "boss": 6.0}
-    ACT_WEIGHT = (1.0, 1.35, 1.7)
+    CAPACITY = {"normal": 680, "elite": 520, "boss": 384}    # 各大类总容量（合计 1,584/进程，约 20 MB CPU 内存）
+    SLOT_BASE = {"normal": 5.0, "elite": 7.0, "boss": 5.0, "boss2": 5.0}
+    TYPE_WEIGHT = {"normal": 1.0, "elite": 3.5, "boss": 5.0}
+    ACT_WEIGHT = (1.0, 1.2, 1.4)
+    RAMP_COUNT = 8.0
     EMA = 0.05
 
     def __init__(self, seed: int):
@@ -107,14 +113,28 @@ class PracticePool:
         x[0] += self.EMA * (float(died) - x[0])
         x[1] += self.EMA * (hp_lost - x[1])
 
+    def difficulty(self, encounter: int) -> float:
+        death, lost = self.stats.get(encounter, (0.5, 0.5))
+        return 0.05 + 2.0 * death + lost
+
     def weight(self, entry) -> float:
         kind, act_idx, encounter = entry[0], entry[1], entry[2]
-        death, lost = self.stats.get(encounter, (0.5, 0.5))
-        return self.TYPE_WEIGHT[kind] * self.ACT_WEIGHT[act_idx] * (0.25 + death + lost)
+        return self.TYPE_WEIGHT[kind] * self.ACT_WEIGHT[act_idx] * self.difficulty(encounter)
 
     def sample(self):
-        items = [e for q in self.entries.values() for e in q]
-        return self.rng.choices(items, [self.weight(e) for e in items])[0] if items else None
+        nonempty = [(key, q) for key, q in self.entries.items() if q]
+        if not nonempty:
+            return None
+        bucket_weights = []
+        item_diffs = []
+        for (act_idx, slot), q in nonempty:
+            diffs = [self.difficulty(e[2]) for e in q]
+            ramp = min(1.0, (len(q) + 1) / self.RAMP_COUNT)
+            bucket_weights.append(self.SLOT_BASE[slot] * self.ACT_WEIGHT[act_idx] * ramp * (sum(diffs) / len(diffs)))
+            item_diffs.append(diffs)
+        idx = self.rng.choices(range(len(nonempty)), bucket_weights)[0]
+        _, chosen_q = nonempty[idx]
+        return self.rng.choices(list(chosen_q), item_diffs[idx])[0]
 
 
 class Game:

@@ -163,22 +163,25 @@ def test_practice_game_win_bootstraps_and_loss_scores_death():
 
 def test_practice_pool_weights_and_capacity():
     pool = rollout.PracticePool(1)
-    assert sum(pool.BUCKET_CAPACITY.values()) == sum(pool.CAPACITY.values()) == 384
+    assert sum(pool.BUCKET_CAPACITY.values()) == sum(pool.CAPACITY.values()) == 1584
     for _ in range(300):
         pool.add("normal", 1, b"x", (0, 0), act=0)
-    assert len(pool.entries[(0, "normal")]) == 96
+    assert len(pool.entries[(0, "normal")]) == 240
+    pool.add("elite", 5, b"x", (0, 0), act=1)
     pool.add("boss", 2, b"x", (0, 0), act=0)
     pool.add("boss", 3, b"x", (0, 0), act=1)
     pool.add("boss", 4, b"x", (0, 0), act=2, final_boss=True)
-    pool.observe(2, True, 1.0); pool.observe(3, True, 1.0); pool.observe(4, True, 1.0); pool.observe(1, False, 0.0)
-    assert np.isclose(pool.weight(pool.entries[(0, "boss")][0]), 6.0 * 1.0 * 2.25)
-    assert np.isclose(pool.weight(pool.entries[(1, "boss")][0]), 6.0 * 1.35 * 2.25)
-    assert np.isclose(pool.weight(pool.entries[(2, "boss2")][0]), 6.0 * 1.7 * 2.25)
-    assert np.isclose(pool.weight(pool.entries[(0, "normal")][0]), 1.0 * 1.0 * 0.25)
+    pool.observe(2, True, 1.0); pool.observe(3, True, 1.0); pool.observe(4, True, 1.0)
+    pool.observe(5, True, 0.5); pool.observe(1, False, 0.0)
+    assert np.isclose(pool.weight(pool.entries[(0, "boss")][0]), 5.0 * 1.0 * 3.05)
+    assert np.isclose(pool.weight(pool.entries[(1, "boss")][0]), 5.0 * 1.2 * 3.05)
+    assert np.isclose(pool.weight(pool.entries[(2, "boss2")][0]), 5.0 * 1.4 * 3.05)
+    assert np.isclose(pool.weight(pool.entries[(1, "elite")][0]), 3.5 * 1.2 * 2.55)
+    assert np.isclose(pool.weight(pool.entries[(0, "normal")][0]), 1.0 * 1.0 * 0.05)
 
 
 def test_practice_pool_stratifies_acts_and_preserves_late_bosses():
-    """DEVLOG 64: flooding Act 1 fights or Act 3 Boss #1 must never evict Act 2 or Act 3 Boss #2 snapshots."""
+    """DEVLOG 64: flooding Act 1 fights or Act 3 Boss #1 must never evict or drown out Act 2 / Act 3 Boss #2."""
     pool = rollout.PracticePool(7)
     pool.add("elite", 201, b"act2_elite", (0, 1), act=1)
     pool.add("boss", 202, b"act2_boss", (0, 2), act=1)
@@ -189,15 +192,16 @@ def test_practice_pool_stratifies_acts_and_preserves_late_bosses():
         pool.add("elite", 102, b"act1_elite", (0, 0), act=0)
         pool.add("boss", 103, b"act1_boss", (0, 0), act=0)
     # Also flood Act 3 Boss #1: must not evict Act 3 Boss #2
-    for _ in range(100):
+    for _ in range(150):
         pool.add("boss", 301, b"act3_boss1_more", (0, 3), act=2, final_boss=False)
     assert len(pool.entries[(1, "elite")]) == 1 and pool.entries[(1, "elite")][0][2] == 201
     assert len(pool.entries[(1, "boss")]) == 1 and pool.entries[(1, "boss")][0][2] == 202
-    assert len(pool.entries[(2, "boss")]) == 16
+    assert len(pool.entries[(2, "boss")]) == 96
     assert len(pool.entries[(2, "boss2")]) == 1 and pool.entries[(2, "boss2")][0][2] == 302
-    # Sampling yields 5-tuple with act preserved
+    # Two-stage sampling ensures even a 1-item frontier bucket is actively practiced without being drowned out
     picked = [pool.sample() for _ in range(200)]
     assert any(e[2] == 302 and e[1] == 2 and e[0] == "boss" for e in picked)
+    assert any(e[2] == 201 and e[1] == 1 and e[0] == "elite" for e in picked)
 
 
 def test_hidden_value_input_never_changes_policy():
