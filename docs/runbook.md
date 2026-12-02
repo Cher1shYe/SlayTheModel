@@ -1,6 +1,6 @@
 # 训练手册（5090 / Colab L4）
 
-2026-11-29 更新。当前只用本地 **24 GB 笔记本 5090** 和 Google AI Pro 订阅自带的 **Colab L4（24 GB）**，不使用 A100。主力网络为 **`medium`（69M）**，`small`（32M）可做对照，`large`（218M）保留配置备查。所有命令直接复制即可。
+2026-12-01 更新。当前只用本地 **24 GB 笔记本 5090** 和 Google AI Pro 订阅自带的 **Colab L4（24 GB）**，不使用 A100。主力网络为 **`medium`（69M）**，`small`（32M）可做对照，`large`（218M）保留配置备查。所有命令直接复制即可。
 
 ---
 
@@ -20,7 +20,7 @@ python -m pytest -q train/tests
 **正常的样子：**
 - 编译末尾：`65/65 test programs passed`
 - 版本输出：`native-41cef1ea-port-v31 13`
-- 测试通过：`115 passed`（无 GPU 时为 `114 passed, 1 skipped`）
+- 测试通过：`116 passed`（无 GPU 时为 `115 passed, 1 skipped`）
 
 > 首次设置提醒：Windows NVIDIA 控制面板 → 管理 3D 设置 → “CUDA - Sysmem Fallback Policy” 设为 **Prefer No Sysmem Fallback**（代码也已内置 `--max-vram-frac 0.92` 防溢出）。旧的无用运行目录可删掉腾空间：`rm -rf runs/5090-train4 runs/bench-micro runs/5090-large`。
 
@@ -136,8 +136,10 @@ python -c "from spire_rl.sim import sim; from spire_rl import public_obs as p; p
 | 字段 | 正常表现 | 异常信号 |
 |---|---|---|
 | `floor_mean` | 从 3.4 慢慢往上涨 | 长期不涨或持续倒退 |
+| `practice_by_act` | 随进度把练习算力转移到 `act2`、`act3` | 长期只有 `act1` 或高层胜率不涨 |
+| `entropy` | 从 1.5 逐渐收敛到 `0.45～0.65` | 反弹回 `0.8+` 或跌破 `0.1` |
 | `learn_s` | 每次更新耗时稳定 | 越来越慢或忽快忽慢 |
-| `gpu_memory_gib.peak_reserved` | `< 21.5`（`medium` 一般 `< 8`） | 接近 22 GiB 或 `free_after` 变 `0.0` |
+| `gpu_memory_gib.peak_reserved` | `< 21.5`（`medium` 一般 `< 5`） | 接近 22 GiB 或 `free_after` 变 `0.0` |
 | `value_ev_macro` | 逐渐升到 0 以上 | 一直停在 0 附近 |
 | `reasons` | 只有 `died` / `won` | 出现 `error` 或 `no_actions` |
 

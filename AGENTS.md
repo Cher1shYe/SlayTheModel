@@ -1,6 +1,8 @@
 # SlayTheModel：交接说明
 
-更新：2026-11-29，America/Los_Angeles（全部事件/先古选项公开物品观察与遗物直连 FEATURE_VERSION 13、WOOD_CARVINGS 选项顺序修正、药水战斗内外确认，DEVLOG 62；第四轮 5090 日志定位、端到端显存/速度/训练正确性修复、主力网络切到 medium 69M 并补齐中文注释，DEVLOG 61；新训练手册 docs/runbook.md 与 --size / --machine 预设、网络大小对比计划，DEVLOG 60；全部卡牌、药水逐行核对，DEVLOG 59；全部 299 件遗物逐行核对 v31，DEVLOG 58；第三轮日志：训练机是 24 GB 笔记本 5090、显存溢出，DEVLOG 57；遗物核对范围更正与生成牌通知，DEVLOG 56；Fur Coat 核查与遗物复查 v30，DEVLOG 55；遗物结算时机与遗物栏顺序、Lord's Parasol v29，DEVLOG 54；通关奖励 1.6，DEVLOG 53；两层时间尺度优势、折扣按层数，DEVLOG 52；价值目标归一化，DEVLOG 51；输入归一化 FEATURE_VERSION 12，DEVLOG 50；学习率预热按步数、网络端复查，DEVLOG 49；整局冒烟测试、遗物上限 64 v28，DEVLOG 48；5090 第二轮日志与速度分析，DEVLOG 47；5090 第一轮结果、练习战、价值函数隐藏信息开关、固定种子评估，DEVLOG 38；第一轮日志 debug，DEVLOG 39；C++ 测试段错误、BF16 精度、诊断日志，DEVLOG 40；六敌人数组修复 v22，DEVLOG 41；随机数调用逐处对照 v23，DEVLOG 42；药水效果对照 v24，DEVLOG 43；铁甲卡牌与能力对照 v25，DEVLOG 44；无色/事件牌、回合时序、A2/A4 观察 v26，DEVLOG 45；其他职业牌、充能球观察、遗物时序 v27，DEVLOG 46）。本文件是接手的唯一入口：第 0 节先说清**已办、缺口、待办**，细节按指向去 [docs/DEVLOG.md](docs/DEVLOG.md)（按节号）、[docs/plan.md](docs/plan.md)（训练方案与已定参数）、[docs/observation-checklist.md](docs/observation-checklist.md)（观察设计）、[docs/content-audit.md](docs/content-audit.md)（规则核对记录）。源码与本文不一致时以源码为准，并更新本文。
+**2026-11-30 补记（America/Los_Angeles，DEVLOG 63）**：已用本机 Steam 的真实 v0.111.0 DLL 编译、运行独立原生测速原型；Fast / Instant 各完成同种子 31 动作、32 个决策点的公开子集与合法动作核对。累计动作往返 45.22 / 29.72 秒，单样本、含界面等待与轮询，不能视为纯规则引擎吞吐或外推到 5090。复现命令见 `parity/README.md`，结构化结果见 `docs/headless-benchmark.json`。仍保留 Godot 场景，尚未抽成纯逻辑训练引擎；C++ 模拟器和 PPO 未改。
+
+更新：2026-12-01，America/Los_Angeles（5090 主力 medium 首轮 482 次更新诊断、练习战按幕与 A10 终局双 Boss 独立分桶、熵衰减校准与按幕练习日志，DEVLOG 64；原生 Fast / Instant 测速原型，DEVLOG 63；全部事件/先古选项公开物品观察与遗物直连 FEATURE_VERSION 13、WOOD_CARVINGS 选项顺序修正、药水战斗内外确认，DEVLOG 62；第四轮 5090 日志定位、端到端显存/速度/训练正确性修复、主力网络切到 medium 69M 并补齐中文注释，DEVLOG 61；新训练手册 docs/runbook.md 与 --size / --machine 预设、网络大小对比计划，DEVLOG 60；全部卡牌、药水逐行核对，DEVLOG 59；全部 299 件遗物逐行核对 v31，DEVLOG 58；第三轮日志：训练机是 24 GB 笔记本 5090、显存溢出，DEVLOG 57；遗物核对范围更正与生成牌通知，DEVLOG 56；Fur Coat 核查与遗物复查 v30，DEVLOG 55；遗物结算时机与遗物栏顺序、Lord's Parasol v29，DEVLOG 54；通关奖励 1.6，DEVLOG 53；两层时间尺度优势、折扣按层数，DEVLOG 52；价值目标归一化，DEVLOG 51；输入归一化 FEATURE_VERSION 12，DEVLOG 50；学习率预热按步数、网络端复查，DEVLOG 49；整局冒烟测试、遗物上限 64 v28，DEVLOG 48；5090 第二轮日志与速度分析，DEVLOG 47；5090 第一轮结果、练习战、价值函数隐藏信息开关、固定种子评估，DEVLOG 38；第一轮日志 debug，DEVLOG 39；C++ 测试段错误、BF16 精度、诊断日志，DEVLOG 40；六敌人数组修复 v22，DEVLOG 41；随机数调用逐处对照 v23，DEVLOG 42；药水效果对照 v24，DEVLOG 43；铁甲卡牌与能力对照 v25，DEVLOG 44；无色/事件牌、回合时序、A2/A4 观察 v26，DEVLOG 45；其他职业牌、充能球观察、遗物时序 v27，DEVLOG 46）。本文件是接手的唯一入口：第 0 节先说清**已办、缺口、待办**，细节按指向去 [docs/DEVLOG.md](docs/DEVLOG.md)（按节号）、[docs/plan.md](docs/plan.md)（训练方案与已定参数）、[docs/observation-checklist.md](docs/observation-checklist.md)（观察设计）、[docs/content-audit.md](docs/content-audit.md)（规则核对记录）。源码与本文不一致时以源码为准，并更新本文。
 
 ## 0. 现状
 
@@ -85,14 +87,16 @@
 
 **5090 第四轮（2026-11-28，日志 `runs/5090-large/log.jsonl`，DEVLOG 61）**：v31、`--size large --machine 5090`（`micro=128, micro_tokens=16000`），8.1 小时 35 次更新、229 万决策，0 异常；平均层数 3.4 → 9.4，价值解释方差 0.85，`value_ev_macro` 0.43。**查清了降了 micro 仍溢出变慢的根因**：活跃张量峰值 `peak_allocated` 仅 11.4 GiB，但逐批可变长度未对齐且未开 `expandable_segments` 导致缓存池碎片使 `peak_reserved` 冲到 24.3–25.1 GiB（> 23.86 GiB，`free_after=0.0`），Windows 静默借用系统内存使采样推理从 59 秒慢到 145 秒；第 31 次更新进第二幕水晶球（240+ 候选动作）再推高显存。**2026-11-29（DEVLOG 61）已全面修复**：开启 `expandable_segments:True` + `--max-vram-frac 0.92` 硬上限、`M/K` 16 对齐、候选动作数 `C` 计入 token 上限、EMA 移至 CPU 并改为按步数平滑、PopArt 价值头缩放、TF32 + 主干残差 BF16、去掉每小批 GPU 同步与 WSL2 读盘开销、锁定跨局终步边界，并将主力切到 `medium`（69.4M）。
 
+**5090 第五轮主力 `medium`（2026-11-30 至 12-01，训练机 `runs/5090-medium1`，DEVLOG 64）**：v31 + `FEATURE_VERSION=13`、`--size medium --machine 5090`（69.4M），跨 3 次续训跑完 **482 次更新、32.27 小时、3,160 万决策**，0 报错。显存彻底稳在 `peak_reserved = 4.35–4.37 GiB / 23.86 GiB`，速度恒定约 4.0 分钟/更新（~98 万决策/小时）。`u1→u305` 平均层数 `3.6 → 22.5–23.1`、进第 2 幕达 `50%–54%`；`u306→u482` 在 `21–24` 层横盘（最高 `24.13` 层、7.1% 进第 3 幕，十余次打进第 49/50 层 A10 终局第 2 个 Boss，整局 `win_rate=0`）。定位出两处拖慢突破二、三幕的机制原因并于 **2026-12-01（DEVLOG 64）修复**：① `PracticePool` 拆为按 `(幕数, 房间槽位)` 独立的 10 个环形桶（含 A10 终局第 2 个 Boss 专桶 `(2, "boss2")`，总容量仍 384）并加幕权重 `(1.0, 1.35, 1.7)`，防止第 1 幕冲掉二、三幕残局；② 熵衰减由 `0.01→0.001 / 3000` 校准为 `0.006→0.001 / 1500`，压制 `u305` 后熵从 `0.65` 向 `0.80` 的反弹；检查点与 `runs/5090-medium1` 直接兼容续训。
+
 **训练框架补完（2026-11-22，DEVLOG 38，只在本机 CPU 小网络验证，未上 GPU）**：
-- 练习战（`--practice`，默认 0.4）：存“进战斗前一刻”的状态，读档后只换战斗随机流、走原本的开战流程，所以起手牌、怪物血量、意图都重新随机；不用旧的 `resample_hidden`（它不换起手牌，还会打乱公开的弃牌堆）。
+- 练习战（`--practice`，默认 0.4）：存“进战斗前一刻”的状态，读档后只换战斗随机流、走原本的开战流程，所以起手牌、怪物血量、意图都重新随机；不用旧的 `resample_hidden`（它不换起手牌，还会打乱公开的弃牌堆）；2026-12-01 起按幕与终局双 Boss 独立分桶（DEVLOG 64）。
 - 价值函数看隐藏信息（`--value-hidden`，默认关）：第一版只看抽牌堆顶 10 张的顺序，策略读不到。
 - 评估：`python -m spire_rl.evaluate --checkpoint <ema.pt>`，1,000 个固定种子、取最大、Wilson 95% 区间。
 
-**测试现状**：C++ 65/65、训练 Python 114 通过 + 1 跳过（需 CUDA 的 BF16 测试）、parity 93 项 + 109 子项；注册表、怪物数值、卡牌编码三项审计通过；63 个 C++ 测试程序在本机 clang 的 AddressSanitizer + UBSan 下干净（训练机 g++ 未复测）。
+**测试现状**：C++ 65/65、训练 Python 115 通过 + 1 跳过（需 CUDA 的 BF16 测试）、parity 109 项通过（2026-12-01）；注册表、怪物数值、卡牌编码三项审计通过；63 个 C++ 测试程序在本机 clang 的 AddressSanitizer + UBSan 下干净（训练机 g++ 未复测）。
 
-**尚未提交（v31 + DEVLOG 61–62）**：DEVLOG 38–62 的改动（含 `sim/bindings/` 新增接口与 `WOOD_CARVINGS` 映射修正）和本文件都只在工作区；最新提交是 `973fc0b`（BF16 地图消息修复）。按约定由用户自行提交；`sim/` 变了，发布时要同步 `v111_simulator`。
+**提交状态（2026-11-30 本地核实）**：当前 `v111_SF2` 为 `6083d3c`（修复 CUDA 默认设备索引），本次开始时工作区干净。DEVLOG 63 的原生测速工具、宿主就绪检查及文档尚未提交；本次没有改 `sim/` 或 `train/`。仍由用户自行提交；未联网刷新远程，不将本地跟踪引用视为远程实时状态。
 
 ### 0.3 缺口
 
@@ -114,7 +118,7 @@
 - 充能球已进公开观察（DEVLOG 46）。A4 按队列结算 Frost、Lightning、Glass 的回合末被动；Hailstorm、Consuming Shadow 和双触发的 Glass 标未知。
 
 #### 0.3.3 原生端欠账（上线原生客户端前必须补；在模拟器里训练不受影响）
-1. 已写好但**未编译、未实跑**的宿主 C# 导出：本幕遭遇（D）、牌面显示值（A1）、Osty 血量、充能球、事件与先古动态选项提示（`DescribeEventOptionHint`，DEVLOG 62）。这台 Mac（`~/Workspace/SlayTheModel`）没有游戏备份，需在有游戏的机器上编译。
+1. **2026-11-30 当前 Mac 已编译并实跑宿主**（仓库 `/Users/yebohou/SlayTheModel`，游戏在 Steam 安装目录；备份目录仍为空）：包含本幕遭遇（D）、牌面显示值（A1）、Osty、充能球和事件/先古选项提示的最新 C# 代码整体构建成功；Fast / Instant 均重放完首战轨迹。本次只核对 `subset`，**新增观察字段尚未逐项执行对拍**，不能将编译和轨迹成功写成完整观察对齐。另一台 `~/Workspace/SlayTheModel` Mac 缺游戏资源的记录仍适用于那台机器。
 2. **A2 招式预测的原生端未写**：宿主要读原生 MoveStateMachine，按同样规则推算。
 3. **A6 选牌用途映射未写**：原生选牌界面 → `PURPOSES` / `service`。
 4. 补完后录一段新的原生记录，用完整对照（非 legacy）核对所有新字段。现在的 `from_native` 缺这些字段会直接报错，不会默默补零。

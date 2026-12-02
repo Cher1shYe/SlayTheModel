@@ -151,6 +151,7 @@ def test_practice_game_win_bootstraps_and_loss_scores_death():
         if step.info:
             seen += 1
             assert step.info["mode"] == "practice" and step.info["reason"] in ("practice_win", "died", "stall", "won")
+            assert step.info["fight_act"] == int(original.act)
             if step.info["reason"] == "practice_win":
                 assert step.boot is not None
             else:
@@ -162,13 +163,41 @@ def test_practice_game_win_bootstraps_and_loss_scores_death():
 
 def test_practice_pool_weights_and_capacity():
     pool = rollout.PracticePool(1)
-    for i in range(300):
-        pool.add("normal", 1, b"x", (0, 0))
-    assert len(pool.entries["normal"]) == 240
-    pool.add("boss", 2, b"x", (0, 0))
-    pool.observe(2, True, 1.0); pool.observe(1, False, 0.0)
-    assert pool.weight(pool.entries["boss"][0]) == 6.0 * 2.25
-    assert pool.weight(pool.entries["normal"][0]) == 0.25
+    assert sum(pool.BUCKET_CAPACITY.values()) == sum(pool.CAPACITY.values()) == 384
+    for _ in range(300):
+        pool.add("normal", 1, b"x", (0, 0), act=0)
+    assert len(pool.entries[(0, "normal")]) == 96
+    pool.add("boss", 2, b"x", (0, 0), act=0)
+    pool.add("boss", 3, b"x", (0, 0), act=1)
+    pool.add("boss", 4, b"x", (0, 0), act=2, final_boss=True)
+    pool.observe(2, True, 1.0); pool.observe(3, True, 1.0); pool.observe(4, True, 1.0); pool.observe(1, False, 0.0)
+    assert np.isclose(pool.weight(pool.entries[(0, "boss")][0]), 6.0 * 1.0 * 2.25)
+    assert np.isclose(pool.weight(pool.entries[(1, "boss")][0]), 6.0 * 1.35 * 2.25)
+    assert np.isclose(pool.weight(pool.entries[(2, "boss2")][0]), 6.0 * 1.7 * 2.25)
+    assert np.isclose(pool.weight(pool.entries[(0, "normal")][0]), 1.0 * 1.0 * 0.25)
+
+
+def test_practice_pool_stratifies_acts_and_preserves_late_bosses():
+    """DEVLOG 64: flooding Act 1 fights or Act 3 Boss #1 must never evict Act 2 or Act 3 Boss #2 snapshots."""
+    pool = rollout.PracticePool(7)
+    pool.add("elite", 201, b"act2_elite", (0, 1), act=1)
+    pool.add("boss", 202, b"act2_boss", (0, 2), act=1)
+    pool.add("boss", 301, b"act3_boss1", (0, 3), act=2, final_boss=False)
+    pool.add("boss", 302, b"act3_boss2", (0, 4), act=2, final_boss=True)
+    for _ in range(500):
+        pool.add("normal", 101, b"act1_norm", (0, 0), act=0)
+        pool.add("elite", 102, b"act1_elite", (0, 0), act=0)
+        pool.add("boss", 103, b"act1_boss", (0, 0), act=0)
+    # Also flood Act 3 Boss #1: must not evict Act 3 Boss #2
+    for _ in range(100):
+        pool.add("boss", 301, b"act3_boss1_more", (0, 3), act=2, final_boss=False)
+    assert len(pool.entries[(1, "elite")]) == 1 and pool.entries[(1, "elite")][0][2] == 201
+    assert len(pool.entries[(1, "boss")]) == 1 and pool.entries[(1, "boss")][0][2] == 202
+    assert len(pool.entries[(2, "boss")]) == 16
+    assert len(pool.entries[(2, "boss2")]) == 1 and pool.entries[(2, "boss2")][0][2] == 302
+    # Sampling yields 5-tuple with act preserved
+    picked = [pool.sample() for _ in range(200)]
+    assert any(e[2] == 302 and e[1] == 2 and e[0] == "boss" for e in picked)
 
 
 def test_hidden_value_input_never_changes_policy():
@@ -408,6 +437,7 @@ def test_size_and_machine_presets():
     assert (a.workers, a.games, a.micro, a.micro_tokens) == (6, 16, 128, 16000)
     m = ppo.parse(["--run", "x", "--size", "medium", "--machine", "5090"])
     assert (m.dim, m.ctx_layers, m.combat_layers, m.heads, m.lr) == (512, 8, 8, 8, 4.5e-5)
+    assert (m.ent_start, m.ent_end, m.ent_updates) == (0.006, 0.001, 1500)
     l4 = ppo.parse(["--run", "x", "--size", "medium", "--machine", "l4"])
     assert (l4.games, l4.micro, l4.micro_tokens) == (16, 128, 16000) and 1 <= l4.workers <= 12
     # Regression check: default "--device cuda" has index=None, which must resolve to an integer index (cuda:0)

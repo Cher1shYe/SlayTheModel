@@ -71,19 +71,36 @@ class Step:
 
 
 class PracticePool:
-    """Recent pre-combat states of one worker. Capacities keep the 15 : 5 : 4 fight mix, so the
-    type weights give the planned share (boss 44%, elite 28%, normal 28%) once full."""
-    CAPACITY = {"normal": 240, "elite": 80, "boss": 64}
+    """单个采样进程的赛前快照题库：按 (第几幕, 房间槽位) 独立分桶，合计容量仍为 384 个压缩快照。
+
+    为什么按幕独立分桶（DEVLOG 64）：
+    从零训练中前期，整局进入第 1 幕的频率是第 2 幕的数倍、第 3 幕的数十倍；若三幕共用同一个先进先出队列，
+    第 1 幕快照会占满 75% 以上席位，并迅速把罕见的第 2 幕 Boss 与第 3 幕双 Boss 快照挤出队列。
+    拆成 10 个独立环形桶后（A10 第 3 幕第 2 场终局 Boss 单独占 ``(2, "boss2")``）：
+    - 低幕打再多场也绝不会挤掉高幕精英、Boss 或终局双 Boss 的残局；
+    - 抽样权重 = 房间权重(1/3/6) × 幕权重(1.0/1.35/1.7) × (0.25 + 近期死亡率 + 近期掉血比)，
+      前期只有第 1 幕时行为不变，打进第 2、3 幕后自动把练习算力集中到卡关的高难战斗。
+    """
+    BUCKET_CAPACITY = {
+        (0, "normal"): 96, (0, "elite"): 32, (0, "boss"): 16,
+        (1, "normal"): 80, (1, "elite"): 32, (1, "boss"): 16,
+        (2, "normal"): 64, (2, "elite"): 16, (2, "boss"): 16, (2, "boss2"): 16,
+    }
+    CAPACITY = {"normal": 240, "elite": 80, "boss": 64}     # 各大类总容量（合计 384，与旧版内存占用相同）
     TYPE_WEIGHT = {"normal": 1.0, "elite": 3.0, "boss": 6.0}
+    ACT_WEIGHT = (1.0, 1.35, 1.7)
     EMA = 0.05
 
     def __init__(self, seed: int):
         self.rng = random.Random(seed)
-        self.entries = {k: deque(maxlen=n) for k, n in self.CAPACITY.items()}
+        self.entries = {k: deque(maxlen=n) for k, n in self.BUCKET_CAPACITY.items()}
         self.stats = {}         # encounter -> [death rate, HP lost / max HP]
 
-    def add(self, kind: str, encounter: int, snapshot: bytes, handle: tuple):
-        self.entries[kind].append((kind, encounter, zlib.compress(snapshot, 1), handle))
+    def add(self, kind: str, encounter: int, snapshot: bytes, handle: tuple,
+            act: int = 0, final_boss: bool = False):
+        act_idx = min(max(int(act), 0), 2)
+        slot = "boss2" if (kind == "boss" and act_idx == 2 and final_boss) else kind
+        self.entries[(act_idx, slot)].append((kind, act_idx, encounter, zlib.compress(snapshot, 1), handle))
 
     def observe(self, encounter: int, died: bool, hp_lost: float):
         x = self.stats.setdefault(encounter, [float(died), hp_lost])
@@ -91,8 +108,9 @@ class PracticePool:
         x[1] += self.EMA * (hp_lost - x[1])
 
     def weight(self, entry) -> float:
-        death, lost = self.stats.get(entry[1], (0.5, 0.5))
-        return self.TYPE_WEIGHT[entry[0]] * (0.25 + death + lost)
+        kind, act_idx, encounter = entry[0], entry[1], entry[2]
+        death, lost = self.stats.get(encounter, (0.5, 0.5))
+        return self.TYPE_WEIGHT[kind] * self.ACT_WEIGHT[act_idx] * (0.25 + death + lost)
 
     def sample(self):
         items = [e for q in self.entries.values() for e in q]
@@ -121,7 +139,7 @@ class Game:
         self.elites = self.bosses = 0
         self.ret = 0.0
         self.parts = {}
-        self.mode, self.fight_kind, self.encounter, self._fight = "full", None, None, None
+        self.mode, self.fight_kind, self.fight_act, self.encounter, self._fight = "full", None, None, None, None
         self.room = None                # kind of the combat in progress (kept when the game is lost in it)
         self.fought = {"normal": 0, "elite": 0, "boss": 0}
         if self.practice and self._start_practice():
@@ -143,7 +161,7 @@ class Game:
         entry = self.pool.sample() if self.pool is not None else None
         if entry is None:
             return False
-        kind, encounter, blob, handle = entry
+        kind, act_idx, encounter, blob, handle = entry
         rc = sim.RunContext()
         try:        # a re-deal that cannot start falls back to a full game; never kill the worker
             if not rc.restore(zlib.decompress(blob)):
@@ -154,7 +172,7 @@ class Game:
         except Exception:
             return False
         self.rc, self.seed = rc, rc.seed
-        self.mode, self.fight_kind, self.encounter = "practice", kind, encounter
+        self.mode, self.fight_kind, self.fight_act, self.encounter = "practice", kind, act_idx, encounter
         self._fight = (encounter, int(rc.hp))
         self.room = kind
         self.fought[kind] += 1
@@ -181,11 +199,15 @@ class Game:
             raise RuntimeError(f"simulator rejected candidate {state.actions[index].key}")
         if not in_combat and rc.screen == sim.RunScreen.COMBAT:
             self.encounter = int(rc.battle.encounter_id)
+            act_idx = min(max(int(rc.act), 0), 2)
             kind = "boss" if rc.combat_is_boss else "elite" if rc.combat_is_elite else "normal"
             self.room = kind
+            self.fight_act = act_idx
             self.fought[kind] += 1
             if self.pool is not None:
-                self.pool.add(kind, self.encounter, before, tuple(handle))
+                if before is not None:
+                    final_boss = (kind == "boss" and act_idx == 2 and self.bosses >= 3)
+                    self.pool.add(kind, self.encounter, before, tuple(handle), act=act_idx, final_boss=final_boss)
                 self._fight = (self.encounter, int(rc.hp))
         if in_combat and (rc.screen != sim.RunScreen.COMBAT or rc.is_terminal):
             self._close_fight(rc.hp <= 0)
@@ -213,7 +235,8 @@ class Game:
         info = {"return": self.ret, "floor": self.prog.floor, "act": int(self.rc.act), "won": self.prog.won,
                 "reason": reason, "decisions": self.driver.decisions, "elites": self.elites,
                 "bosses": self.bosses, "parts": self.parts, "mode": self.mode, "fight": self.fight_kind,
-                "encounter": self.encounter, "seed": self.seed, "fought": dict(self.fought),
+                "fight_act": self.fight_act, "encounter": self.encounter, "seed": self.seed,
+                "fought": dict(self.fought),
                 "death_room": None if reason in ("won", "practice_win") else (self.room or "noncombat")}
         self._new_game()
         return r, info

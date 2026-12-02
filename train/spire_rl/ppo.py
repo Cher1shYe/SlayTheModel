@@ -133,9 +133,11 @@ def parse(argv=None):
     a.add_argument("--vf-coef", type=float, default=0.5)
     a.add_argument("--no-value-norm", dest="value_norm", action="store_false",
                    help="关闭价值目标归一化（默认开启并带 PopArt 输出层平滑缩放）")
-    a.add_argument("--ent-start", type=float, default=0.01)
+    # 熵正则衰减（DEVLOG 64）：原 0.01 -> 0.001 / 3000 轮按 3 天 A100 估算，在 5090 跑 482 轮后仍高达 0.0086，
+    # 导致进入第 2 幕微优势区间后策略熵从 0.65 反弹到 0.80；调为 0.006 -> 0.001 / 1500 轮（续训 u500 处约 0.0043）。
+    a.add_argument("--ent-start", type=float, default=0.006)
     a.add_argument("--ent-end", type=float, default=0.001)
-    a.add_argument("--ent-updates", type=int, default=3000, help="熵正则系数从 ent-start 线性衰减到 ent-end 的更新次数")
+    a.add_argument("--ent-updates", type=int, default=1500, help="熵正则系数从 ent-start 线性衰减到 ent-end 的更新次数")
     a.add_argument("--grad-clip", type=float, default=1.0)
     a.add_argument("--ema-updates", type=float, default=50.0,
                    help="EMA 评估权重的指数平均窗口（按更新次数计，默认 50 次≈330 万决策，与机器快慢无关）")
@@ -785,8 +787,17 @@ class Trainer:
                                errors=[error_line(f) for f in finished if "error" in f][:3],
                                **run_metrics(finished))
                 if practice:
-                    rec["practice"] = {k: {"fights": len(x), "win_rate": float(np.mean([f["reason"] != "died" and f["reason"] in ("practice_win", "won") for f in x]))}
+                    rec["practice"] = {k: {"fights": len(x), "win_rate": float(np.mean([f["reason"] in ("practice_win", "won") for f in x]))}
                                        for k in ("normal", "elite", "boss") if (x := [f for f in practice if f["fight"] == k])}
+                    rec["practice_by_act"] = {
+                        f"act{act_idx + 1}": {
+                            k: {"fights": len(x), "win_rate": float(np.mean([f["reason"] in ("practice_win", "won") for f in x]))}
+                            for k in ("normal", "elite", "boss")
+                            if (x := [f for f in practice if f.get("fight_act") == act_idx and f["fight"] == k])
+                        }
+                        for act_idx in (0, 1, 2)
+                        if any(f.get("fight_act") == act_idx for f in practice)
+                    }
                     rec["practice_errors"] = [error_line(f) for f in practice if "error" in f][:3]
                 log.write(json.dumps(rec) + "\n"); log.flush()
                 print(f"u{self.update} {rec['decisions_per_s']:.0f} dec/s collect {t_collect:.0f}s learn {t2 - t1:.0f}s "

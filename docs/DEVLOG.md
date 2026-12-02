@@ -1650,3 +1650,57 @@ ruleset **`native-41cef1ea-port-v17`**；数据布局没有变化，快照仍为
 **验证**：重新编译 C++ 扩展并跑 `sim/build.py --test` **65/65 全部通过**；Python `train/tests` **114 通过 + 1 跳过**（新增 8 位先古直连与动态副产物单测、动态/静态事件连线与 NoSL/有界单测、战斗内外药水使用/丢弃与事件锁单测），`parity/tests` **93 项全部通过**（含 `PARITY0001` 32 个决策点完整回放）。原生宿主 C# 代码待上线原生客户端前在有游戏的机器上编译实跑。
 
 **同日补充（训练机器与手册精简）**：用户决定不再使用 A100，改用本地免费 24 GB 笔记本 5090 与 Google AI Pro 订阅自带的 Colab L4（24 GB，Ada 架构支持 BF16 + TF32；排除无硬件 BF16 的 T4）。`ppo.py` 新增 `--machine l4` 预设（`min(12, CPU-2) × 16` 局，`micro=128, micro_tokens=16000`），并将 `docs/runbook.md` 精简重写为“5090 编译检查 → 测速 → 5090 训练 → Colab L4 挂载云盘训练 → 三种续训场景”。
+
+## 63. 原生 Fast / Instant 隔离测速原型与就绪边界修正（2026-11-30，America/Los_Angeles；模拟器与训练源码不变）
+
+**目的与资源**：用户希望验证真实 DLL 的无界面执行路径，评估后续是否值得抽成训练引擎。本机 Steam 安装 `/Users/yebohou/Library/Application Support/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.app` 已核实为 **v0.111.0 / 41cef1ea**；arm64 `sts2.dll` SHA-256 为 `9cb4f1ad8c9f284aa8fec3122ffd6d780bbf543d875c817abdd12ff63fbf12b4`。备份目录为空不等于本机没有游戏。本轮使用真实 DLL、Godot `--headless` 和原生场景，**不是脱离 Godot 的纯逻辑引擎，也没有替换 PPO 的模拟器环境**。
+
+**实现**：
+
+- `NativeHostConfig.cs` 与 `NativeBootstrap.cs` 增加 `STS2_HEADLESS_FAST_MODE=fast|instant`；在原生初始化完成后设置，避开游戏启动将 Instant 重置为 Fast 的逻辑。未配置时仍默认 Fast，没有启用 `NonInteractiveMode`、`TestMode` 或 AutoSlay 驱动。
+- `run_bench_host.py` 只复制已准备好的小项目，检查真实安装与 staged DLL 同为锁定版本；每次生成新的独立 profile，存档位于 `~/Library/Application Support/SlayTheModelParityBench-<UTC时间>-<编号>/`，路径写入 `launch.json`。真实游戏和原存档不改。宿主核验 Godot 的实际存档目录；Fast / Instant 不并行运行，每次测速重新启动。
+- `bench_native.py` 重放固定 31 动作序列，每一步先核对已覆盖公开状态与完整语义合法动作，再计时提交动作到新的稳定 ready；差异、未知语义或错误立即停止，不重试动作。`/api/health` 提供实际模式、启动时间、采集累计时间等运行元数据，不进入策略观察或决策 revision。
+- 保留原有 **120 毫秒输入冷却、150 毫秒状态采集**；本轮客户端轮询也是 150 毫秒，要求连续两次相同 ready。没有将动画、等待和传输成本混称为纯 DLL 规则结算。
+
+**实跑发现并修正的宿主问题**：
+
+1. 换房时地图先关闭、楼层和遭遇历史先更新，旧 Neow 场景仍可能暂时可见，原宿主会发布“新楼层数据 + 旧事件按钮”的 ready。新增全局 `Transition.InTransition` / `MapScreen.IsTraveling` 门禁，切换结束前标 busy、禁用动作。
+2. 原生 `RevealIntents` 启动淡入后便返回，动作队列空不代表怪物意图已经显示稳定。新增对可见怪物 `_intentFadeTween` 的运行状态检查，等待原生淡入/淡出完成，不提前取隐藏意图，也不猜固定等待秒数。两项修正只影响宿主何时接收动作，没有改模拟器或游戏规则。
+
+**同版宿主最终结果**：铁甲 A10、种子 `PARITY0001`，Neow → 地图 → 首战 → 金币/药水/卡牌奖励（含跳过后重开）→ 回地图。Fast、Instant 各完成 **31 个动作、32 个决策点**，分别与模拟器的公开子集和语义合法动作核对通过；两组原生记录互比同样无差异。最终均为 51/80 HP、258 金币、12 张牌和 Ashwater。覆盖为 `subset`，**不是新版完整网络观察张量或整局规则对拍**。
+
+| 模式 | 31 次动作往返累计 | 平均每次往返 |
+| --- | ---: | ---: |
+| Fast | 45.21656 秒 | 1458.6 毫秒 |
+| Instant | 29.72274 秒 | 958.8 毫秒 |
+
+Instant 在本次轨迹中累计耗时减少 **34.27%**，这是描述性结果。每种模式只有一个通过样本，未控制后台负载、调度与内存压力；机器为 **Apple M1、16 GB 内存**，启动日志中的 available 仅约 **0.7–0.8 GB** 且波动。不能外推到 24 GB 笔记本 5090、并行环境数量或实际训练吞吐。
+
+`native_roundtrip` 包含原生结算、动画、宿主导出、HTTP、冷却和轮询；进程启动、新局创建、Python 对照与写报告不计入这项累计。模拟器 `step` 与公开观察编码分别计时，不能据此声称两种规则引擎相差多少倍。`host_capture_delta` 覆盖整段健康快照区间，和往返时间重叠，不能直接相加或相减。完整指标、同版源码/DLL 哈希及原始报告路径保存在 [headless-benchmark.json](headless-benchmark.json)；原始记录在 git 忽略的 `parity/stage/`，其中最终 Fast 为 `fast-final/20261201T034429Z-0a03d9`，Instant 为 `instant-final/20261201T034012Z-1cd147`。复现命令见 [parity/README.md](../parity/README.md)。
+
+**验证与收尾**：C# 构建 **0 警告、0 错误**；`parity/tests` **109 项通过**；本轮重新执行 `sim/build.py --test --jobs 2`，**C++ 65/65 全部通过**（包括 `native_step3_events` 和最终 `snapshot_validation`，构建记录已刷新）。`sim/`、`train/` 源码没有修改；所有本轮原生宿主已停止，改动尚未提交。
+
+## 64. 5090 主力 `medium` 首轮 482 次更新诊断、练习战按幕与终局双 Boss 分桶、熵衰减校准（2026-12-01，America/Los_Angeles；模拟器规则 `v31` 与 `FEATURE_VERSION=13` 不变，检查点直接兼容续训）
+
+**实测数据（`runs/5090-medium1/log.jsonl`，24 GB 笔记本 5090，`--size medium --machine 5090`）**：
+- 跨 3 次分段续训累计完成 **482 次更新、32.27 小时墙钟、3,160 万决策（`31,603,776` 样本）、15,309 个优化器步**，整局与练习战均 **0 报错、0 异常**（仅 `u287` 1 次正常 20 回合 `stall` 判负）。
+- **显存与吞吐全面验证通过**：`peak_allocated` 全程稳定在 **4.11–4.17 GiB**，`peak_reserved` **4.35–4.37 GiB / 23.86 GiB**（`free_after = 18.12–18.15 GiB`，即使遇到 `max_per_row = 351` 也纹丝不动），彻底根除了第 2–4 轮的显存碎片与系统内存溢出减速；每次更新稳定约 **240 秒（采样约 100 秒、更新约 140 秒，约 98 万决策/小时）**。
+- **三段学习曲线**：
+  1. `u1 → u173`（0～10.9 小时，1,130 万样本）：攻克第 1 幕，`floor_mean` `3.56 → 19.3`，`return_mean` `-0.154 → +0.06`，进第 2 幕比例 `0% → 36%`，练习战普通/精英/Boss 胜率升至 `93% / 75% / 37%`。
+  2. `u174 → u305`（10.9～20.3 小时，2,000 万样本）：持续突破，`floor_mean` 升至 **`22.5～23.1`**，`return_mean` 翻倍至 **`+0.10～+0.12`**，进第 2 幕突破 **`50%～54%`**，进第 3 幕升至 `3%～6%`（单轮最多 13 局），练习战 Boss 胜率升至 `48%`。
+  3. `u306 → u482`（20.3～32.3 小时，3,160 万样本）：进入约 12 小时的平台期，`floor_mean` 在 `21～24` 层横盘（`u441` 最高 **`24.13` 层**、回报 `+0.141`、56.2% 进第 2 幕、7.1% 进第 3 幕），约 9.5 万局整局 `win_rate` 仍为 **`0.0`**——几乎每轮都有 1～5 局打到第 48 层（第 3 幕第 1 个 Boss），十余次击败第 1 个 Boss 走到第 49/50 层（A10 第 3 幕第 2 个终局 Boss），尚未打穿第 2 个 Boss。
+
+**平台期根因定位（已由日志与源码核实）**：
+1. **第 2 幕强度断层与零通关稀疏反馈**：整局 82%+ 到达第 17 层（第 1 幕 Boss），约半数进入第 2 幕；但进第 2 幕的对局一半死于第 2 幕精英/群怪（`DECIMILLIPEDE_ELITE`、`ENTOMANCER_ELITE`、`INFESTED_PRISMS_ELITE`），到达第 33 层第 2 幕 Boss（`KAISER_CRAB_BOSS`、`KNOWLEDGE_DEMON_BOSS`、`THE_INSATIABLE_BOSS`）的 35～45 局死掉约七八成，仅剩 4～12 局进第 3 幕；因 0 通关未见过 `+1.6` 终局大奖，`value_ev_combat` 已达 `0.90～0.92`，而局外估值 `value_ev_macro` 停在 `0.50～0.63`。
+2. **`PracticePool` 三幕共用 FIFO 队列导致高层残局被第 1 幕挤出**（`rollout.py`）：原 `CAPACITY = {"normal": 240, "elite": 80, "boss": 64}` 不区分幕数；整局进第 1 幕 Boss 的频率是第 2 幕 Boss 的 3～4 倍、第 3 幕第 1 个 Boss 的 25 倍、第 3 幕第 2 个 Boss 的数百倍，导致练习池 75% 以上被第 1 幕占据，罕见的第 2 幕 Boss 与第 3 幕双 Boss 快照几轮内即被冲掉。
+3. **熵衰减周期过长引起后期策略发散**（`ppo.py`）：原 `--ent-updates 3000` 按 3 天 A100 设定，在 5090 跑 482 轮后 `ent_coef` 仍高达 `0.00856`；`u305` 后进入第 2 幕微弱单步优势区间，偏高熵奖励把策略熵 `entropy` 从 `0.65` 反推回 `0.78～0.80`（与早期第二轮熵偏高导致次优动作保留概率同类），并在 `u353`、`u459` 触发 KL 早停后出现层数小幅回落。
+
+**改动（不改模拟器、不改观察版本与网络结构，直接兼容 `runs/5090-medium1` 原地续训）**：
+1. **`PracticePool` 按 `(第几幕, 房间槽位)` 拆为 10 个独立环形桶**（`train/spire_rl/rollout.py`）：
+   - `BUCKET_CAPACITY`：第 1 幕 `96/32/16`、第 2 幕 `80/32/16`、第 3 幕 `64/16/16` + A10 第 3 幕第 2 场终局 Boss 专属桶 `(2, "boss2"): 16`（由整局 `self.bosses >= 3` 判定）；各大类总容量仍为 `240 + 80 + 64 = 384`（内存占用不变），低幕快照绝不再挤掉高幕或终局第 2 个 Boss 的快照；
+   - 抽样权重乘上幕权重 `ACT_WEIGHT = (1.0, 1.35, 1.7)`，在保留第 1 幕基础维护占比的同时，把练习算力自动集中到第 2 幕精英/Boss 与第 3 幕双 Boss。
+2. **校准熵正则衰减曲线并补充按幕练习日志**（`train/spire_rl/ppo.py`、`docs/runbook.md`）：
+   - 默认熵系数由 `0.01 → 0.001 / 3000 轮` 调整为 `0.006 → 0.001 / 1500 轮`（在 `u500` 续训点平滑落到约 `0.0043`，抑制 `0.80` 熵反弹并保留第 3 幕探索度）；
+   - `log.jsonl` 新增 `practice_by_act`（按 `act1`、`act2`、`act3` 分别记录 `normal`/`elite`/`boss` 练习场数与胜率），原 `practice` 汇总字段保持不变。
+
+**验证（本机 CPU）**：`train/tests` 115 通过 + 1 跳过（新增 `PracticePool` 跨幕防挤出、A10 终局双 Boss 独立保底、`fight_act` 与新熵衰减参数单测），`parity/tests` 109 项通过，C++ 65/65 未受影响。
