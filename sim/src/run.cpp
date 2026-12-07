@@ -1793,9 +1793,11 @@ void RunContext::enter_map_point(int nodeIdx) {
     mark_visited(*this, nodeIdx);
     actFloor = row + 1;
     ++floor;
-    if (run_has_relic(*this, RelicId::MAW_BANK) && !mawBankPurchased) {
-        run_gain_gold(*this, 12);
-    }
+    // MawBank.AfterRoomEntered: +12 gold once the room has been created and entered
+    // (after the event is picked and started, the shop stocked, ...), not before.
+    auto mawBank = [&]() {
+        if (run_has_relic(*this, RelicId::MAW_BANK) && !mawBankPurchased) run_gain_gold(*this, 12);
+    };
     const MapPointType point = static_cast<MapPointType>(map.nodes[nodeIdx].type);
     // lastPointType records this point for the NEXT Unknown roll: SHOP iff its
     // room is a Shop (MapPointHistoryEntry.HasRoomOfType(Shop)). It is assigned
@@ -1827,6 +1829,7 @@ void RunContext::enter_map_point(int nodeIdx) {
         case MapPointType::ANCIENT:
             lastPointType = static_cast<std::int8_t>(point);
             event_begin(*this, event_ancient_for_act(*this), true);
+            mawBank();
             return;
         case MapPointType::UNKNOWN:
             room = static_cast<RoomType>(roll_unknown_room_type());
@@ -1844,10 +1847,19 @@ void RunContext::enter_map_point(int nodeIdx) {
     // Native creates/selects the room before BeforeRoomEntered. Events must
     // therefore run their eligibility check before this card transforms.
     if (room != RoomType::EVENT) advanceDowsing();
-    if (point == MapPointType::UNKNOWN && run_has_relic(*this, RelicId::PLANISPHERE) && hp > 0) {
-        hp = std::min(maxHp, hp + 5);  // Planisphere Heal 5
-    }
+    // Planisphere.AfterRoomEntered (Unknown points): heal 5 once the room exists. For a
+    // fight the battle copies the run HP, so it heals first; other rooms heal after the
+    // room is set up (an event's IsAllowed and first page see the HP before the heal).
+    auto planisphere = [&]() {
+        if (point == MapPointType::UNKNOWN && run_has_relic(*this, RelicId::PLANISPHERE) && hp > 0)
+            hp = std::min(maxHp, hp + 5);  // Planisphere Heal 5
+    };
+    const bool combatRoom = room == RoomType::MONSTER || room == RoomType::ELITE || room == RoomType::BOSS;
+    if (combatRoom) planisphere();
 
+    // Combat copies the run gold into the battle and writes it back afterwards; no
+    // combat-start effect reads gold, so the bank pays before the fight is set up.
+    if (room == RoomType::MONSTER || room == RoomType::ELITE || room == RoomType::BOSS) mawBank();
     switch (room) {
         case RoomType::MONSTER:
             combatIsElite = false;
@@ -1897,6 +1909,8 @@ void RunContext::enter_map_point(int nodeIdx) {
             }
             advanceDowsing();
             event_begin(*this, evt, false);
+            mawBank();
+            planisphere();
             break;
         }
         case RoomType::REST:
@@ -1907,18 +1921,34 @@ void RunContext::enter_map_point(int nodeIdx) {
             if (run_has_relic(*this, RelicId::ETERNAL_FEATHER))
                 hp = std::min(maxHp, hp + 3 * (deckCount / 5));
             if (run_has_relic(*this, RelicId::VENERABLE_TEA_SET)) teaSetPending = true;
+            mawBank();
             break;
         case RoomType::SHOP:
             roll_shop();
             if (run_has_relic(*this, RelicId::MEAL_TICKET)) hp = std::min(maxHp, hp + 15);
             screen = RunScreen::SHOP;
             parasolRelicCursor = -1;
-            // LordsParasol.AfterRoomEntered (relic order: Meal Ticket's heal is unaffected).
-            if (run_has_relic(*this, RelicId::LORDS_PARASOL)) lords_parasol_purchase_everything();
+            // LordsParasol and MawBank are both AfterRoomEntered relics: relic-bar order decides
+            // whether the bank pays before Parasol's purchases disable it.
+            {
+                int bankSlot = -1, parasolSlot = -1;
+                for (int i = 0; i < relicCount; ++i) {
+                    if (relics[i] == static_cast<int>(RelicId::MAW_BANK) && bankSlot < 0) bankSlot = i;
+                    if (relics[i] == static_cast<int>(RelicId::LORDS_PARASOL) && parasolSlot < 0) parasolSlot = i;
+                }
+                const bool bankFirst = parasolSlot < 0 || (bankSlot >= 0 && bankSlot < parasolSlot);
+                if (bankFirst) mawBank();
+                // LordsParasol.AfterRoomEntered (relic order: Meal Ticket's heal is unaffected).
+                if (run_has_relic(*this, RelicId::LORDS_PARASOL)) lords_parasol_purchase_everything();
+                if (!bankFirst) mawBank();
+            }
+            planisphere();
             break;
         case RoomType::TREASURE:
             prepare_treasure();
             screen = RunScreen::TREASURE;
+            mawBank();
+            planisphere();
             break;
     }
 }

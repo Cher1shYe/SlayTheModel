@@ -1500,6 +1500,203 @@ int main() {
         check("r03_hellraiser_rage_block", b.player.block, 3);
     }
     {
+        // HardenedShellPower.BeforeSideTurnStart resets the HP-loss allowance at the
+        // start of the enemy side's turn too: after the player used up all 20 this
+        // turn, Demise (enemy turn end, unblockable) still takes 9 HP.
+        BattleContext b;
+        Card deck[10];
+        for (int i = 0; i < 10; ++i) deck[i] = make_card(CardId::STRIKE_IRONCLAD, false, i + 1);
+        b.init(Encounter::SETUP_SKULKING_COLONY_ELITE, 99, deck, 10, 10, 500, 500);
+        check("shell_colony_has_shell", b.monsters[0].power[static_cast<int>(PowerId::HARDENED_SHELL)], 20);
+        b.monsters[0].shellHpLostThisTurn = 20;
+        b.add_monster_power(0, PowerId::DEMISE, 9);
+        const int hp = b.monsters[0].hp;
+        b.end_player_turn();
+        check("shell_resets_on_enemy_turn_start", hp - b.monsters[0].hp, 9);
+    }
+    {
+        // RandomEnemy cards have no CardPlay.Target: playing Sword Boomerang in the
+        // Kaiser Crab fight must not turn the player (SurroundedPower.BeforeCardPlayed).
+        BattleContext b;
+        Card deck[10];
+        for (int i = 0; i < 10; ++i) deck[i] = make_card(CardId::STRIKE_IRONCLAD, false, i + 1);
+        b.init(Encounter::SETUP_KAISER_CRAB_BOSS, 7, deck, 10, 10, 500, 500);
+        b.handCount = 0;
+        b.player.energy = 10;
+        check("crab_surrounded", b.player_power(PowerId::SURROUNDED) > 0, 1);
+        int left = -1, right = -1;
+        for (int i = 0; i < b.monsterCount; ++i) {
+            if (b.monsters[i].power[static_cast<int>(PowerId::BACK_ATTACK_LEFT)] > 0) left = i;
+            if (b.monsters[i].power[static_cast<int>(PowerId::BACK_ATTACK_RIGHT)] > 0) right = i;
+        }
+        check("crab_has_both_sides", left >= 0 && right >= 0, 1);
+        // Face so that a turn toward monster 0 (the action's default target) would flip.
+        b.player.surroundedFacingRight =
+            b.monsters[0].power[static_cast<int>(PowerId::BACK_ATTACK_LEFT)] > 0;
+        const bool facing = b.player.surroundedFacingRight;
+        b.hand[b.handCount++] = make_card(CardId::SWORD_BOOMERANG, false, 801);
+        play(b);
+        check("crab_random_card_keeps_facing", b.player.surroundedFacingRight == facing, 1);
+    }
+    {
+        // Creature.RemoveAllPowersAfterDeath: a Decimillipede segment that dies while a
+        // sibling lives keeps only ReattachPower (Bulk Strength, Weak, Vulnerable, Poison go).
+        BattleContext b;
+        Card deck[10];
+        for (int i = 0; i < 10; ++i) deck[i] = make_card(CardId::STRIKE_IRONCLAD, false, i + 1);
+        b.init(Encounter::SETUP_DECIMILLIPEDE_ELITE, 7, deck, 10, 10, 500, 500);
+        Monster &m = b.monsters[0];
+        const int reattach = m.power[static_cast<int>(PowerId::REATTACH)];
+        m.strength = 4; m.weak = 2; m.vulnerable = 2; m.power[static_cast<int>(PowerId::POISON)] = 5;
+        b.damage_monster(0, 999);
+        check("deci_dead_segment_reviving", m.reviving, true);
+        check("deci_dead_segment_strength", m.strength, 0);
+        check("deci_dead_segment_weak", m.weak + m.vulnerable + m.power[static_cast<int>(PowerId::POISON)], 0);
+        check("deci_dead_segment_keeps_reattach", m.power[static_cast<int>(PowerId::REATTACH)], reattach);
+    }
+    {
+        // Waterfall Giant: only SteamEruptionPower survives the death, so a Weak left on
+        // the giant does not weaken the explosion.
+        BattleContext b;
+        Card deck[10];
+        for (int i = 0; i < 10; ++i) deck[i] = make_card(CardId::STRIKE_IRONCLAD, false, i + 1);
+        b.init(Encounter::SETUP_WATERFALL_GIANT_BOSS, 7, deck, 10, 10, 500, 500);
+        Monster &m = b.monsters[0];
+        m.power[static_cast<int>(PowerId::STEAM_ERUPTION)] = 29;
+        m.weak = 3; m.vulnerable = 2; m.strength = -2;
+        b.damage_monster(0, 99999);
+        check("giant_about_to_blow", m.alive && m.move == 6, true);
+        check("giant_debuffs_removed", m.weak + m.vulnerable + (m.strength != 0), 0);
+        check("giant_keeps_steam", m.power[static_cast<int>(PowerId::STEAM_ERUPTION)], 29);
+    }
+    {
+        // Possess{Strength,Speed}Power record only reductions that happened: with
+        // Artifact blocking both Debilitating Smogs, the deaths give nothing back.
+        BattleContext b;
+        Card deck[10];
+        for (int i = 0; i < 10; ++i) deck[i] = make_card(CardId::DEFEND_IRONCLAD, false, i + 1);
+        b.init(Encounter::SETUP_THE_LOST_AND_FORGOTTEN_NORMAL, 7, deck, 10, 10, 500, 500);
+        b.player.power[static_cast<int>(PowerId::ARTIFACT)] = 2;
+        b.end_player_turn();
+        check("possess_artifact_blocked", b.player_power(PowerId::STRENGTH) + b.player_power(PowerId::DEXTERITY), 0);
+        for (int i = 0; i < b.monsterCount; ++i) b.damage_monster(i, 9999);
+        check("possess_artifact_no_refund_str", b.player_power(PowerId::STRENGTH), 0);
+        check("possess_artifact_no_refund_dex", b.player_power(PowerId::DEXTERITY), 0);
+    }
+    {
+        // A Decimillipede segment's death is a real death (AfterDeath with
+        // wasRemovalPrevented = false): Melancholy in hand gets cheaper.
+        BattleContext b;
+        Card deck[10];
+        for (int i = 0; i < 10; ++i) deck[i] = make_card(CardId::STRIKE_IRONCLAD, false, i + 1);
+        b.init(Encounter::SETUP_DECIMILLIPEDE_ELITE, 7, deck, 10, 10, 500, 500);
+        b.hand[b.handCount++] = make_card(CardId::MELANCHOLY, false, 811);
+        const int before = card_cost(b.hand[b.handCount - 1]);
+        b.damage_monster(0, 999);
+        check("deci_death_fires_after_death", card_cost(b.hand[b.handCount - 1]), before - 1);
+    }
+    {
+        // IllusionPower.ShouldPowerBeRemovedOnDeath: buffs and temporary debuffs stay,
+        // other debuffs (Poison) go.
+        auto b = base();
+        Monster &m = b.monsters[0];
+        m.power[static_cast<int>(PowerId::ILLUSION)] = 1;
+        m.power[static_cast<int>(PowerId::POISON)] = 5;
+        m.power[static_cast<int>(PowerId::DARK_SHACKLES)] = 2;
+        m.strength = 3; m.weak = 2;
+        b.damage_monster(0, 99999);
+        check("illusion_reviving", m.reviving, true);
+        check("illusion_poison_removed", m.power[static_cast<int>(PowerId::POISON)] + m.weak, 0);
+        check("illusion_temp_debuff_kept", m.power[static_cast<int>(PowerId::DARK_SHACKLES)], 2);
+        check("illusion_strength_kept", m.strength, 3);
+    }
+    {
+        // CreatureCmd.Damage hits every target of an AoE before Kill(killedCreatures):
+        // killing one Kaiser Crab arm does not give the other its Crab Rage block in
+        // time to absorb the same hit.
+        BattleContext b;
+        Card deck[10];
+        for (int i = 0; i < 10; ++i) deck[i] = make_card(CardId::STRIKE_IRONCLAD, false, i + 1);
+        b.init(Encounter::SETUP_KAISER_CRAB_BOSS, 7, deck, 10, 10, 500, 500);
+        b.monsters[0].hp = 1;
+        b.monsters[0].block = b.monsters[1].block = 0;
+        const int hp1 = b.monsters[1].hp;
+        b.attack_all(10, 1, true);
+        check("crab_aoe_first_arm_dead", b.monsters[0].alive, false);
+        check("crab_aoe_second_arm_hit", hp1 - b.monsters[1].hp, 10);
+        check("crab_aoe_rage_after_hit", b.monsters[1].block, 99);
+        check("crab_aoe_rage_strength", b.monsters[1].strength, 6);
+    }
+    {
+        // PoisonPower.AfterSideTurnStart: one Unblockable tick per enemy turn (it used to
+        // tick again, blockable, when the enemy acted).
+        auto b = base();
+        b.monsters[0].power[static_cast<int>(PowerId::POISON)] = 5;
+        b.monsters[0].block = 0;
+        const int hp = b.monsters[0].hp;
+        b.end_player_turn();
+        check("enemy_poison_once_damage", hp - b.monsters[0].hp, 5);
+        check("enemy_poison_once_left", b.monsters[0].power[static_cast<int>(PowerId::POISON)], 4);
+    }
+    {
+        // GetResultLocationForCardPlay runs before OnPlay: Razor Tooth upgrades Prolong (the
+        // upgrade removes Exhaust) in AfterCardPlayed, but this play still exhausts it.
+        auto b = base();
+        b.relics[b.relicCount++] = static_cast<int>(RelicId::RAZOR_TOOTH);
+        b.hand[b.handCount++] = make_card(CardId::PROLONG, false, 821);
+        play(b);
+        check("razor_tooth_prolong_still_exhausted", b.exhaustCount, 1);
+        check("razor_tooth_prolong_upgraded", b.exhaustCount > 0 && b.exhaust[0].upgraded, 1);
+        check("razor_tooth_prolong_not_discarded", b.discardCount, 0);
+    }
+    {
+        // CombatManager.DoTurnEnd exhausts Ethereal cards before turn-end-in-hand cards
+        // resolve: Feel No Pain's block from the Dazed absorbs the Burn.
+        auto b = base();
+        b.player.block = 0;
+        b.player.power[static_cast<int>(PowerId::FEEL_NO_PAIN)] = 3;
+        b.hand[b.handCount++] = make_card(CardId::BURN, false, 901);
+        b.hand[b.handCount++] = make_card(CardId::DAZED, false, 902);
+        const int hp = b.player.hp;
+        b.discard_hand();
+        check("turn_end_ethereal_first_hp", hp - b.player.hp, 0);
+        check("turn_end_ethereal_first_block", b.player.block, 1);
+        check("turn_end_burn_discarded", b.discardCount, 1);
+    }
+    {
+        // CardCmd.AutoPlay rolls a CombatTargets target only for AnyEnemy cards: an
+        // auto-played Sword Boomerang uses exactly one roll per hit.
+        auto b = base();
+        Rng expected = b.targetRng;
+        const Card boomerang = make_card(CardId::SWORD_BOOMERANG, false, 802);
+        const int hits = card_var(boomerang, VarId::REPEAT);
+        for (int i = 0; i < hits; ++i) expected.next_int(0, 0);
+        b.auto_play_random(boomerang, false);
+        check("autoplay_random_card_target_rolls", b.targetRng.next_int(0, 999), expected.next_int(0, 999));
+    }
+    {
+        // Hook.AfterCardDrawn still runs after HellraiserPower's Early auto-play:
+        // ConfusedPower re-rolls the played Strike's cost (consuming
+        // CombatEnergyCosts) and ChainsOfBindingPower binds it, pile unchecked.
+        auto b = base();
+        b.add_player_power(PowerId::HELLRAISER, 1);
+        b.add_player_power(PowerId::CONFUSED, 1);
+        b.add_player_power(PowerId::CHAINS_OF_BINDING, 1);
+        Rng expected = b.energyCostRng;
+        const int roll = expected.next_int(0, 3);
+        b.draw[b.drawCount++] = make_card(CardId::STRIKE_IRONCLAD, false, 703);
+        b.draw_cards(1);
+        check("r03_hellraiser_played", b.attacksPlayedThisTurn, 1);
+        const Card *played = b.find_in_discard(703);
+        check("r03_hellraiser_confused_found", played != nullptr, 1);
+        if (played) {
+            check("r03_hellraiser_confused_cost", card_cost(*played), roll);
+            check("r03_hellraiser_chains_bound", played->bound, 1);
+        }
+        check("r03_hellraiser_chains_count", b.boundAfflictedThisTurn, 1);
+        check("r03_hellraiser_confused_rng", b.energyCostRng.next_int(0, 99), expected.next_int(0, 99));
+    }
+    {
         auto b = base();
         b.add_player_power(PowerId::STAMPEDE, 1);
         hand(b, CardId::STRIKE_IRONCLAD);
@@ -2238,6 +2435,12 @@ int main() {
         play_inflame.target = 0;
         check("r6_galvanized_power_playable", b.step(play_inflame), 1);
         check("r6_galvanized_power_damage", b.player.hp, 494);
+        // GalvanicPower damage is Unpowered | Move, not Unblockable: block absorbs it.
+        b.player.block = 10;
+        b.add_card_to_hand(make_card(CardId::INFLAME, false, b.nextUid++));
+        check("r6_galvanized_power_damage_blocked_playable", b.step(play_inflame), 1);
+        check("r6_galvanized_power_damage_blocked_hp", b.player.hp, 494);
+        check("r6_galvanized_power_damage_blocked_block", b.player.block, 4);
     }
     {
         BattleContext b;

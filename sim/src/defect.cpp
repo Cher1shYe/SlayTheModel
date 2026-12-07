@@ -14,7 +14,8 @@ void damage_all(BattleContext &bc, int amount) {
     int targets[MAX_MONSTERS];   // CombatState.HittableEnemies, fixed before the first hit
     const int n = bc.living_enemies(targets);
     for (int k = 0; k < n && bc.outcome == Outcome::UNDECIDED; ++k)
-        if (bc.monsters[targets[k]].alive) bc.damage_monster(targets[k], amount, true, false);
+        if (bc.monsters[targets[k]].alive) bc.damage_monster(targets[k], amount, true, false, false, true);
+    bc.resolve_deferred_deaths(targets, n);
 }
 bool temporary_focus(PowerId id) {
     return id == PowerId::FOCUSED_STRIKE || id == PowerId::HOTFIX ||

@@ -274,7 +274,8 @@ void damage_all(BattleContext &bc, int amount) {
     int targets[MAX_MONSTERS];   // CombatState.HittableEnemies, fixed before the first hit
     const int n = bc.living_enemies(targets);
     for (int k = 0; k < n && bc.outcome == Outcome::UNDECIDED; ++k)
-        if (bc.monsters[targets[k]].alive) bc.damage_monster(targets[k], amount);
+        if (bc.monsters[targets[k]].alive) bc.damage_monster(targets[k], amount, true, false, false, true);
+    bc.resolve_deferred_deaths(targets, n);   // one CreatureCmd.Damage call: deaths after every hit
 }
 
 void gain_power(BattleContext &bc, PowerId power, int amount) {
@@ -849,6 +850,12 @@ void relics_card_played(BattleContext &bc, const Card &card) {
         const auto id = static_cast<RelicId>(bc.relics[slot]);
         switch (id) {
             case RelicId::DAUGHTER_OF_THE_WIND: if (attack) bc.gain_block(1, false, false); break;
+            case RelicId::RAZOR_TOOTH:
+                // RazorTooth.AfterCardPlayed: CardCmd.Upgrade on every Attack/Skill play iteration,
+                // so a replayed card's later iterations already use the upgraded values.
+                if ((attack || skill) && bc.activePlay.active && card_upgradable(bc.activePlay.card))
+                    card_apply_upgrade(bc.activePlay.card);
+                break;
             case RelicId::MUSIC_BOX:
                 if (attack && bc.relicAux[slot] == 0) {
                     bc.relicAux[slot] = 1;

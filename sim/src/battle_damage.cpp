@@ -7,12 +7,12 @@
 #include "sts2/regent.h"
 namespace sts2 {
 DamageDealt BattleContext::damage_monster(int idx, int amount, bool fromPlayer,
-                                          bool poweredAttack, bool unblockable) {
+                                          bool poweredAttack, bool unblockable, bool deferDeath) {
     DamageDealt res;
     bool diedThisHit = false;
     if (idx < 0 || idx >= monsterCount) return res;
     Monster &m = monsters[idx];
-    if (!m.alive || m.reviving) return res;
+    if (!m.alive || m.reviving || m.hp <= 0) return res;   // hp <= 0: death deferred in this batch
     amount=std::max(0,amount);
     if (poweredAttack && m.power[static_cast<int>(PowerId::COVERED)] > 0) return res;
     // ThornsPower.BeforeDamageReceived: a powered attack from the player
@@ -94,7 +94,7 @@ DamageDealt BattleContext::damage_monster(int idx, int amount, bool fromPlayer,
         if(poweredAttack&&!necro.dealingOstyDamage)silent_after_attack_damage(*this,idx,res.unblocked);
         regent_after_damage_given(*this,idx,poweredAttack&&!necro.dealingOstyDamage);
     }
-    if(diedThisHit)resolve_monster_death(idx);
+    if(diedThisHit&&!deferDeath)resolve_monster_death(idx);
     // AfterDamageReceived hooks run for surviving targets.
 
     if (m.alive && m.hp > 0) {
@@ -216,6 +216,21 @@ int BattleContext::damage_player(int amount, bool unblockable, bool poweredAttac
     return remaining;
 }
 
+namespace {
+// Creature.RemoveAllPowersAfterDeath for an enemy that stays in combat after dying:
+// every power is removed (no AfterRemoved effect restores anything) except `keep`,
+// whose ShouldPowerBeRemovedAfterOwnerDeath() is false.
+void remove_powers_after_death(Monster &m, PowerId keep) {
+    const int kept = m.power[static_cast<int>(keep)];
+    for (int &v : m.power) v = 0;
+    m.power[static_cast<int>(keep)] = kept;
+    m.strength = m.vulnerable = m.weak = 0;
+    m.tempStrengthLoss = 0;
+    m.nemesisIntangible = false;
+    m.grappleCount = 0;
+}
+}  // namespace
+
 void BattleContext::resolve_monster_death(int idx) {
     Monster &m=monsters[idx];const MonsterDef &def=monster_def(m.id);
     if (m.id == MonsterId::LOUSE_PROGENITOR) m.aux[0] = 0;
@@ -260,9 +275,6 @@ void BattleContext::resolve_monster_death(int idx) {
     }
     const int stolenStrength=m.power[static_cast<int>(PowerId::POSSESS_STRENGTH)]>0?m.aux[0]:0;
     const int stolenSpeed=m.power[static_cast<int>(PowerId::POSSESS_SPEED)]>0?m.aux[0]:0;
-    const bool removalPrevented=m.power[static_cast<int>(PowerId::STEAM_ERUPTION)]>0 ||
-        (m.power[static_cast<int>(PowerId::ADAPTABLE)]>0&&def.reviveState!=255&&m.aux[0]<2) ||
-        m.power[static_cast<int>(PowerId::REATTACH)]>0 || m.power[static_cast<int>(PowerId::DOOR_REVIVAL)]>0;
 
             m.hp = 0;
             // Each SwipePower creates its own skippable special-card reward
@@ -273,7 +285,10 @@ void BattleContext::resolve_monster_death(int idx) {
             if (m.power[static_cast<int>(PowerId::STEAM_ERUPTION)] > 0 &&
                 m.id == MonsterId::WATERFALL_GIANT) {
                 // TriggerAboutToBlowState keeps the giant in the encounter
-                // through its windup and explosion.
+                // through its windup and explosion. SteamEruptionPower survives the
+                // death; RemoveAllPowersAfterDeath strips everything else (Weak,
+                // Strength down, ...), so the explosion is not weakened.
+                remove_powers_after_death(m, PowerId::STEAM_ERUPTION);
                 m.alive = true;
                 m.reviving = false;
                 m.stunned = false;
@@ -291,8 +306,23 @@ void BattleContext::resolve_monster_death(int idx) {
                 m.stunned = false;
                 m.combatEndBlocker = false;
                 m.block = 0;
+                // IllusionPower.ShouldPowerBeRemovedOnDeath: buffs (Strength of any sign,
+                // Illusion, Minion) and temporary debuffs (ITemporaryPower: Dark Shackles,
+                // Piercing Wail, ...) stay; every other debuff (Weak, Vulnerable, Poison,
+                // Doom, ...) is removed.
                 m.weak = m.vulnerable = 0;
-                m.power[static_cast<int>(PowerId::GRAPPLE)] = 0;
+                for (int p = 0; p < static_cast<int>(PowerId::COUNT); ++p) {
+                    const PowerId id = static_cast<PowerId>(p);
+                    switch (id) {
+                        case PowerId::CRUSH_UNDER: case PowerId::DARK_SHACKLES: case PowerId::DYING_STAR:
+                        case PowerId::ENFEEBLING_TOUCH: case PowerId::MANGLE_POW:
+                        case PowerId::MONARCHS_GAZE_STRENGTH_DOWN: case PowerId::PIERCING_WAIL:
+                        case PowerId::PLOW: case PowerId::SHACKLING_POTION:
+                            continue;
+                        default:
+                            if (power_type_is_debuff(id)) m.power[p] = 0;
+                    }
+                }
                 m.grappleCount = 0;
                 m.power[static_cast<int>(PowerId::MINION)] = 1;
                 relics_monster_died(*this);
@@ -360,6 +390,9 @@ void BattleContext::resolve_monster_death(int idx) {
                     }
                 }
                 if (siblingAlive) {
+                    // Only ReattachPower survives the death: Bulk's Strength, Weak,
+                    // Vulnerable and Poison are gone when the segment reattaches.
+                    remove_powers_after_death(m, PowerId::REATTACH);
                     m.reviving = true;
                     m.alive = true;  // non-interactable, but still gets a reattach turn
                     m.block = 0;
@@ -483,7 +516,20 @@ void BattleContext::resolve_monster_death(int idx) {
         if (sneakySlot >= 0 && fatSlot >= 0) std::swap(monsters[sneakySlot].orderKey, monsters[fatSlot].orderKey);
         hpDyingMaxHp = 0;
     }
-    necrobinder_after_death(*this,removalPrevented);
+    // Every enemy death here is a real death in native: Hook.ShouldDie only blocks it
+    // for the player (Fairy in a Bottle, Lizard Tail). Steam Eruption, Reattach and
+    // Adaptable keep the creature in combat but still fire AfterDeath with
+    // wasRemovalPrevented = false (Melancholy, death count).
+    necrobinder_after_death(*this,false);
+}
+void BattleContext::resolve_deferred_deaths(const int *targets, int count) {
+    // CreatureCmd.Damage: Kill(killedCreatures) in result order, after every target was hit.
+    for (int k = 0; k < count; ++k) {
+        const int i = targets[k];
+        if (i >= 0 && i < monsterCount && monsters[i].alive && !monsters[i].reviving && monsters[i].hp <= 0)
+            resolve_monster_death(i);
+    }
+    check_outcome();
 }
 void BattleContext::kill_monster(int idx) {
     if(idx<0||idx>=monsterCount||!monsters[idx].alive||monsters[idx].reviving)return;

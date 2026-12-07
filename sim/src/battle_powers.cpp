@@ -83,6 +83,7 @@ static bool power_is_debuff(PowerId id,int amount) {
         default:return false;
     }
 }
+bool power_type_is_debuff(PowerId id) { return power_is_debuff(id, 1); }
 static bool power_visible(PowerId id) {
     switch(id) {
         case PowerId::AMBERGRIS:

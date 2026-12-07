@@ -15,6 +15,7 @@ Encoded inputs are ~98% zeros, so they travel and are stored sparse (``pack`` / 
 """
 from __future__ import annotations
 
+import base64
 import os
 import random
 import signal
@@ -73,17 +74,17 @@ class Step:
 class PracticePool:
     """单个采样进程的赛前快照题库：按 (第几幕, 房间槽位) 拆成 10 个独立环形桶，总容量 1,584 个压缩快照。
 
-    内存解耦与自动达标课程设计（DEVLOG 64）：
+    内存解耦与课程设计（DEVLOG 64，选桶权重 DEVLOG 65 改为固定配比）：
     1. 容量与抽样占比解耦：实测单个 RunContext 经 zlib 压缩后仅约 10～14 KB（纯 CPU 内存、0 显存），
        每进程扩至 1,584 个快照（6 进程共 9,504 套残局仅占约 115 MB 系统内存）以保留充足的牌组构筑多样性；
-       抽样改为“先按各桶课程权重选桶，再在桶内按遭遇难度抽残局”，大缓冲区只增加牌组多样性，绝不稀释刚打进去的高幕新桶。
-    2. 不截断整局的自动战斗课程：
-       - 60% 整局始终打完整 A10 三幕，避免硬截断分阶段课程造成局外选牌变成“只顾第一幕”的短视构筑；
-       - 40% 练习战中，每个桶权重 = 槽位基准(普通5 / 精英7 / Boss5) × 幕权重(1.0 / 1.2 / 1.4) × 渐进系数 × 桶内平均难度，
-         单场难度 = ``0.05 + 2.0×近期死亡率 + 1.0×近期掉血比``：
-         已接近无伤稳赢的第 1 幕小怪自动退居 ~2.5% 防遗忘占比；尚未达到 99% 低战损高手线的第 1 幕精英继续保留打磨火力；
-         高死亡率的第 2 幕三大精英、第 2 幕 Boss 与第 3 幕双 Boss 自动获得主力练习算力；
-         渐进系数 ``min(1.0, (桶内数量 + 1) / 8)`` 既让刚解锁的首个终局快照立刻获得有效训练，又防止单套绝境牌组独占抽样。
+       抽样“先按固定配比选桶，再在桶内按遭遇难度抽残局”，大缓冲区只增加牌组多样性，不改变各桶占比。
+    2. 不截断整局：60% 整局始终打完整 A10 三幕，避免局外选牌变成“只顾第一幕”的短视构筑。
+    3. 40% 练习战的选桶权重 = ``BUCKET_WEIGHT[桶] × 渐进系数 min(1, (桶内数量 + 1) / 8)``，各桶都有快照时就是表里的百分比。
+       DEVLOG 64 原来用“死亡率越高权重越大”选桶，结果第 3 幕 Boss（胜率 5～7%，几乎学不动）吃掉约 39% 练习，
+       而整局里第 2 幕死亡约占 46%、第 1 幕 Boss 约 31%，第 3 幕不到 10%（DEVLOG 65，u713–u813）。
+       现改为固定配比：第 2 幕精英与 Boss 各 25%（主力）、第 1 幕 Boss 12%、第 3 幕合计 23%（保底，不让后期失忆），
+       其余为防遗忘的小份额。桶内仍按单场难度 ``0.05 + 2.0×近期死亡率 + 1.0×近期掉血比`` 抽，
+       所以同一桶里更难的遭遇（如第 2 幕的 Decimillipede）抽得更多。
     """
     BUCKET_CAPACITY = {
         (0, "normal"): 240, (0, "elite"): 160, (0, "boss"):  96,
@@ -91,7 +92,13 @@ class PracticePool:
         (2, "normal"): 200, (2, "elite"): 160, (2, "boss"):  96, (2, "boss2"): 96,
     }
     CAPACITY = {"normal": 680, "elite": 520, "boss": 384}    # 各大类总容量（合计 1,584/进程，约 20 MB CPU 内存）
-    SLOT_BASE = {"normal": 5.0, "elite": 7.0, "boss": 5.0, "boss2": 5.0}
+    # 选桶配比（合计 100，各桶都有快照时即为练习战占比 %；DEVLOG 65）
+    BUCKET_WEIGHT = {
+        (0, "normal"): 3.0, (0, "elite"): 6.0, (0, "boss"): 12.0,
+        (1, "normal"): 6.0, (1, "elite"): 25.0, (1, "boss"): 25.0,
+        (2, "normal"): 3.0, (2, "elite"): 8.0, (2, "boss"): 6.0, (2, "boss2"): 6.0,
+    }
+    # 以下两项只供 weight() 给出单个快照的旧版参考分数（单测在用），抽样不再使用
     TYPE_WEIGHT = {"normal": 1.0, "elite": 3.5, "boss": 5.0}
     ACT_WEIGHT = (1.0, 1.2, 1.4)
     RAMP_COUNT = 8.0
@@ -118,6 +125,7 @@ class PracticePool:
         return 0.05 + 2.0 * death + lost
 
     def weight(self, entry) -> float:
+        """旧版（DEVLOG 64）单个快照的参考分数；sample() 不用它。"""
         kind, act_idx, encounter = entry[0], entry[1], entry[2]
         return self.TYPE_WEIGHT[kind] * self.ACT_WEIGHT[act_idx] * self.difficulty(encounter)
 
@@ -127,11 +135,10 @@ class PracticePool:
             return None
         bucket_weights = []
         item_diffs = []
-        for (act_idx, slot), q in nonempty:
-            diffs = [self.difficulty(e[2]) for e in q]
+        for key, q in nonempty:
             ramp = min(1.0, (len(q) + 1) / self.RAMP_COUNT)
-            bucket_weights.append(self.SLOT_BASE[slot] * self.ACT_WEIGHT[act_idx] * ramp * (sum(diffs) / len(diffs)))
-            item_diffs.append(diffs)
+            bucket_weights.append(self.BUCKET_WEIGHT[key] * ramp)
+            item_diffs.append([self.difficulty(e[2]) for e in q])
         idx = self.rng.choices(range(len(nonempty)), bucket_weights)[0]
         _, chosen_q = nonempty[idx]
         return self.rng.choices(list(chosen_q), item_diffs[idx])[0]
@@ -301,7 +308,13 @@ class Game:
                     lock_episode(r, info, boot)
                     continue
                 if not state.actions:
+                    try:        # 非终局却没有合法动作是模拟器 / 动作导出的 bug：保存现场，供 rc.restore 后重看
+                        snap = base64.b64encode(zlib.compress(self.rc.snapshot(), 6)).decode("ascii")
+                    except Exception as exc:
+                        snap = f"snapshot failed: {exc}"[:200]
+                    screen = str(self.rc.screen)
                     r, info = self._finish("no_actions")
+                    info["anomaly"] = {"screen": screen, "snapshot_zlib_b64": snap}
                     lock_episode(r, info)
                     continue
                 d = self.driver.decide(state)

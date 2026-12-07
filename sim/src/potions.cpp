@@ -67,7 +67,8 @@ void apply_damage_all(BattleContext &bc, int amount) {
     // by a death during this damage are not hit.
     int targets[MAX_MONSTERS];
     const int n = hittable_enemies(bc, targets);
-    for (int k = 0; k < n; ++k) if (bc.monsters[targets[k]].alive) bc.damage_monster(targets[k], amount);
+    for (int k = 0; k < n; ++k) if (bc.monsters[targets[k]].alive) bc.damage_monster(targets[k], amount, true, false, false, true);
+    bc.resolve_deferred_deaths(targets, n);
 }
 
 void apply_damage_one(BattleContext &bc, int target, int amount) {

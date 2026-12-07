@@ -204,8 +204,9 @@ bool colorless_effect(BattleContext &bc, Card &card, int target) {
                 if (i == target || !bc.monsters[i].alive) continue;
                 const int thorns = bc.monsters[i].power[static_cast<int>(PowerId::THORNS)];
                 if (thorns > 0) bc.damage_player(thorns);
-                if (bc.outcome == Outcome::UNDECIDED) bc.damage_monster(i, splash, true, false);
+                if (bc.outcome == Outcome::UNDECIDED) bc.damage_monster(i, splash, true, false, false, true);
             }
+            bc.resolve_deferred_deaths(targets, n);
             return true;
         }
         case CardId::PANACHE_CARD:

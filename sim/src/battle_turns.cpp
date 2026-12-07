@@ -150,8 +150,8 @@ void BattleContext::start_player_turn(bool extraTurn) {
     blockGainEntriesThisPlay = 0;
     playedAttackOrSkillThisTurn = false;
     attackSkillPlaysThisTurn = 0;
-    // HardenedShellPower.BeforeSideTurnStart(side Player): the per-turn HP-loss
-    // allowance is restored at the start of every player turn.
+    // HardenedShellPower.BeforeSideTurnStart: the per-turn HP-loss allowance is
+    // restored at the start of every turn of either side (enemy side: monster_turn).
     for (int i = 0; i < monsterCount; ++i) monsters[i].shellHpLostThisTurn = 0;
     jugglingTriggeredThisTurn = false;
     reboundPending = false;
@@ -678,6 +678,18 @@ bool BattleContext::monster_turn() {
     // SlowPower.AfterSideTurnStart: the card count resets when the monsters'
     // own side begins its turn.
     for (int i = 0; i < monsterCount; ++i) monsters[i].slowCardsThisTurn = 0;
+    // HardenedShellPower.BeforeSideTurnStart has no side check: the HP-loss
+    // allowance also resets when the enemy side starts its turn, so damage dealt
+    // during the enemy turn (Thorns, Flame Barrier) gets a fresh cap.
+    for (int i = 0; i < monsterCount; ++i) monsters[i].shellHpLostThisTurn = 0;
+    // CombatManager.StartTurn(enemy side): every enemy's Creature.AfterTurnStart clears its
+    // block (Hook.ShouldClearBlock: Burrowed keeps it) before AfterSideTurnStart (Poison,
+    // Sandpit, ...) and before the first enemy acts -- so block one enemy gives another
+    // during the turn (Guardbot -> Fabricator) is kept.
+    for (int i = 0; i < monsterCount; ++i)
+        if (monsters[i].alive && monsters[i].power[static_cast<int>(PowerId::BURROWED)] <= 0)
+            monsters[i].block = 0;
+    // PoisonPower.AfterSideTurnStart: once per enemy, Unblockable, before anyone acts.
     silent_enemy_turn_start(*this);
     check_outcome();
     if (outcome != Outcome::UNDECIDED) { inMonsterTurn = false; return true; }
@@ -739,10 +751,43 @@ bool BattleContext::monster_turn_continue() {
 }
 
 void BattleContext::discard_hand() {
-    // end-of-turn in-hand status/curses triggers (C# HasTurnEndInHandEffect).
+    // CombatManager.DoTurnEnd. RegretCard counts the hand in BeforeSideTurnEnd, before anything
+    // leaves it.
     const int handAtEnd = handCount;
-    for (int i = 0; i < handCount && outcome == Outcome::UNDECIDED; ++i) {
-        const Card &c = hand[i];
+    const auto turnEndEffect = [](CardId id) {   // CardModel.HasTurnEndInHandEffect
+        switch (id) {
+            case CardId::BURN: case CardId::TOXIC: case CardId::INFECTION: case CardId::BECKON:
+            case CardId::WITHER: case CardId::DECAY: case CardId::BAD_LUCK: case CardId::REGRET:
+            case CardId::DOUBT: case CardId::SHAME: case CardId::DEBT:
+                return true;
+            default:
+                return false;
+        }
+    };
+    const auto ethereal = [&](const Card &c) {
+        return card_has(c, CF_ETHEREAL) || c.etherealThisCombat || (c.hexed && player_power(PowerId::HEX) > 0);
+    };
+    // Both lists are taken from the hand before anything moves: first every Ethereal card
+    // without a turn-end effect is exhausted (Feel No Pain block lands before Burn), then each
+    // turn-end card goes to the play pile, resolves, and is discarded (or exhausted if Ethereal).
+    std::uint16_t etherealUids[MAX_HAND], turnEndUids[MAX_HAND];
+    int etherealN = 0, turnEndN = 0;
+    for (int i = 0; i < handCount; ++i) {
+        if (turnEndEffect(hand[i].id)) turnEndUids[turnEndN++] = hand[i].uid;
+        else if (ethereal(hand[i])) etherealUids[etherealN++] = hand[i].uid;
+    }
+    const auto take = [&](std::uint16_t uid, Card &out) {
+        for (int i = 0; i < handCount; ++i)
+            if (hand[i].uid == uid) { out = hand[i]; remove_at(hand, handCount, i); return true; }
+        return false;
+    };
+    for (int k = 0; k < etherealN && outcome == Outcome::UNDECIDED; ++k) {
+        Card c;
+        if (take(etherealUids[k], c)) move_to_exhaust(c, true);
+    }
+    for (int k = 0; k < turnEndN && outcome == Outcome::UNDECIDED; ++k) {
+        Card c;
+        if (!take(turnEndUids[k], c)) continue;
         switch (c.id) {
             case CardId::BURN:
             case CardId::TOXIC:
@@ -783,7 +828,10 @@ void BattleContext::discard_hand() {
             default:
                 break;
         }
+        if (ethereal(c)) move_to_exhaust(c, true);
+        else move_to_discard(c);
     }
+    if (outcome != Outcome::UNDECIDED) return;
     Card kept[MAX_HAND];
     int keptN = 0;
     // Hook.ShouldFlush == false keeps the whole hand.
@@ -800,11 +848,9 @@ void BattleContext::discard_hand() {
     handCount = 0;
     for (int i = 0; i < count; ++i) {
         const Card &c = cards[i];
-        // Ethereal is resolved before retention (C# CombatManager end-of-turn).
-        if (card_has(c, CF_ETHEREAL) || c.etherealThisCombat ||
-            (c.hexed && player_power(PowerId::HEX) > 0)) {
-            move_to_exhaust(c, true);
-        } else if (card_has(c, CF_RETAIN) || retainAll) {
+        // Ethereal cards were exhausted above (DoTurnEnd); FlushPlayerHand only retains or
+        // discards, so a card that entered the hand after that list was taken is discarded.
+        if (card_has(c, CF_RETAIN) || retainAll) {
             if (keptN < MAX_HAND) kept[keptN++] = c;
         } else {
             move_to_discard(c);

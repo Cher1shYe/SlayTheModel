@@ -43,6 +43,7 @@ int main() {
         assert(hp - b.player.hp == base);
         for (int cast = 1; cast <= 2; ++cast) {
             m.move = 0; // MIASMA: block before this cast's Dexterity gain
+            m.block = 0; // enemy-side turn start clears block (BattleContext::monster_turn)
             monster_act(b, m);
             assert(m.block == 8 + 2 * (cast - 1));
             assert(m.power[static_cast<int>(PowerId::DEXTERITY)] == 2 * cast);
@@ -56,6 +57,7 @@ int main() {
         // Powered monster block applies Dexterity before Frail, then floors.
         m.power[static_cast<int>(PowerId::FRAIL)] = 2;
         m.move = 0;
+        m.block = 0; // enemy-side turn start clears block (BattleContext::monster_turn)
         monster_act(b, m);
         assert(m.block == 9); // (8 + current Dexterity 4) * 0.75
 

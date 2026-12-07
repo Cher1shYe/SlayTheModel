@@ -184,7 +184,9 @@ bool event_allowed_now(const RunContext &rc, int id) {
         case EV_WATERLOGGED_SCRIPTORIUM: return rc.gold >= 55;
         case EV_ENDLESS_CONVEYOR: return rc.gold >= 120;
         case EV_TRASH_HEAP: return rc.hp > 5;
-        case EV_PUNCH_OFF: return rc.floor >= 6;
+        // RunState.TotalFloor at PullNextEvent: the event is picked in CreateRoom, before the
+        // current point joins MapPointHistory, so it is one less than rc.floor here.
+        case EV_PUNCH_OFF: return rc.floor - 1 >= 6;
         case EV_WHISPERING_HOLLOW: return rc.gold >= 44;
         case EV_ZEN_WEAVER: return rc.gold >= 125;
         case EV_COLORFUL_PHILOSOPHERS: return unlocked_character_pool_count(rc) > 1;
@@ -207,7 +209,7 @@ bool event_allowed_now(const RunContext &rc, int id) {
         case EV_RANWID_THE_ELDER:
             return rc.act > 0 && tradable_relic_count(rc) > 0 && rc.gold >= 100 && rc.potionCount > 0;
         case EV_SLIPPERY_BRIDGE:
-            if (rc.floor <= 6) return false;
+            if (rc.floor - 1 <= 6) return false;   // TotalFloor before this point (see Punch Off)
             for (int i = 0; i < rc.deckCount; ++i) if (card_can_transform_from_deck(rc.deck[i])) return true;
             return false;
         case EV_AMALGAMATOR: {

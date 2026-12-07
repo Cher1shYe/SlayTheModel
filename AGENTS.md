@@ -2,7 +2,7 @@
 
 **2026-11-30 补记（America/Los_Angeles，DEVLOG 63）**：已用本机 Steam 的真实 v0.111.0 DLL 编译、运行独立原生测速原型；Fast / Instant 各完成同种子 31 动作、32 个决策点的公开子集与合法动作核对。累计动作往返 45.22 / 29.72 秒，单样本、含界面等待与轮询，不能视为纯规则引擎吞吐或外推到 5090。复现命令见 `parity/README.md`，结构化结果见 `docs/headless-benchmark.json`。仍保留 Godot 场景，尚未抽成纯逻辑训练引擎；C++ 模拟器和 PPO 未改。
 
-更新：2026-12-01，America/Los_Angeles（5090 主力 medium 首轮 482 次更新诊断、练习战按幕与 A10 终局双 Boss 独立分桶、熵衰减校准与按幕练习日志，DEVLOG 64；原生 Fast / Instant 测速原型，DEVLOG 63；全部事件/先古选项公开物品观察与遗物直连 FEATURE_VERSION 13、WOOD_CARVINGS 选项顺序修正、药水战斗内外确认，DEVLOG 62；第四轮 5090 日志定位、端到端显存/速度/训练正确性修复、主力网络切到 medium 69M 并补齐中文注释，DEVLOG 61；新训练手册 docs/runbook.md 与 --size / --machine 预设、网络大小对比计划，DEVLOG 60；全部卡牌、药水逐行核对，DEVLOG 59；全部 299 件遗物逐行核对 v31，DEVLOG 58；第三轮日志：训练机是 24 GB 笔记本 5090、显存溢出，DEVLOG 57；遗物核对范围更正与生成牌通知，DEVLOG 56；Fur Coat 核查与遗物复查 v30，DEVLOG 55；遗物结算时机与遗物栏顺序、Lord's Parasol v29，DEVLOG 54；通关奖励 1.6，DEVLOG 53；两层时间尺度优势、折扣按层数，DEVLOG 52；价值目标归一化，DEVLOG 51；输入归一化 FEATURE_VERSION 12，DEVLOG 50；学习率预热按步数、网络端复查，DEVLOG 49；整局冒烟测试、遗物上限 64 v28，DEVLOG 48；5090 第二轮日志与速度分析，DEVLOG 47；5090 第一轮结果、练习战、价值函数隐藏信息开关、固定种子评估，DEVLOG 38；第一轮日志 debug，DEVLOG 39；C++ 测试段错误、BF16 精度、诊断日志，DEVLOG 40；六敌人数组修复 v22，DEVLOG 41；随机数调用逐处对照 v23，DEVLOG 42；药水效果对照 v24，DEVLOG 43；铁甲卡牌与能力对照 v25，DEVLOG 44；无色/事件牌、回合时序、A2/A4 观察 v26，DEVLOG 45；其他职业牌、充能球观察、遗物时序 v27，DEVLOG 46）。本文件是接手的唯一入口：第 0 节先说清**已办、缺口、待办**，细节按指向去 [docs/DEVLOG.md](docs/DEVLOG.md)（按节号）、[docs/plan.md](docs/plan.md)（训练方案与已定参数）、[docs/observation-checklist.md](docs/observation-checklist.md)（观察设计）、[docs/content-audit.md](docs/content-audit.md)（规则核对记录）。源码与本文不一致时以源码为准，并更新本文。
+更新：2026-12-02，America/Los_Angeles（5090 主力 medium 首轮 482 次更新诊断、练习池 4 倍扩容与按幕/终局双 Boss 两阶段自动达标课程、熵衰减校准与按幕练习日志，DEVLOG 64；原生 Fast / Instant 测速原型，DEVLOG 63；全部事件/先古选项公开物品观察与遗物直连 FEATURE_VERSION 13、WOOD_CARVINGS 选项顺序修正、药水战斗内外确认，DEVLOG 62；第四轮 5090 日志定位、端到端显存/速度/训练正确性修复、主力网络切到 medium 69M 并补齐中文注释，DEVLOG 61；新训练手册 docs/runbook.md 与 --size / --machine 预设、网络大小对比计划，DEVLOG 60；全部卡牌、药水逐行核对，DEVLOG 59；全部 299 件遗物逐行核对 v31，DEVLOG 58；第三轮日志：训练机是 24 GB 笔记本 5090、显存溢出，DEVLOG 57；遗物核对范围更正与生成牌通知，DEVLOG 56；Fur Coat 核查与遗物复查 v30，DEVLOG 55；遗物结算时机与遗物栏顺序、Lord's Parasol v29，DEVLOG 54；通关奖励 1.6，DEVLOG 53；两层时间尺度优势、折扣按层数，DEVLOG 52；价值目标归一化，DEVLOG 51；输入归一化 FEATURE_VERSION 12，DEVLOG 50；学习率预热按步数、网络端复查，DEVLOG 49；整局冒烟测试、遗物上限 64 v28，DEVLOG 48；5090 第二轮日志与速度分析，DEVLOG 47；5090 第一轮结果、练习战、价值函数隐藏信息开关、固定种子评估，DEVLOG 38；第一轮日志 debug，DEVLOG 39；C++ 测试段错误、BF16 精度、诊断日志，DEVLOG 40；六敌人数组修复 v22，DEVLOG 41；随机数调用逐处对照 v23，DEVLOG 42；药水效果对照 v24，DEVLOG 43；铁甲卡牌与能力对照 v25，DEVLOG 44；无色/事件牌、回合时序、A2/A4 观察 v26，DEVLOG 45；其他职业牌、充能球观察、遗物时序 v27，DEVLOG 46）。本文件是接手的唯一入口：第 0 节先说清**已办、缺口、待办**，细节按指向去 [docs/DEVLOG.md](docs/DEVLOG.md)（按节号）、[docs/plan.md](docs/plan.md)（训练方案与已定参数）、[docs/observation-checklist.md](docs/observation-checklist.md)（观察设计）、[docs/content-audit.md](docs/content-audit.md)（规则核对记录）。源码与本文不一致时以源码为准，并更新本文。
 
 ## 0. 现状
 
@@ -18,7 +18,7 @@
 - 一个网络打整局；**从零开始纯 PPO**；直接在 A10 上训练和评估；**MCTS 教师 / 战斗先验蒸馏路线放弃**（plan 第 7 节）。
 - **网络**：早期第 1–4 轮用 `large`（宽 768、12+12 层，218.1M）；**2026-11-29 用户拍板将主力重心切到 `medium`（宽 512、局外 8 层 + 战斗 8 层，69.4M 参数，学习率 4.5e-5）**，兼顾策略容量与 3 天 A100 可完成的更新步数（约 3,400 次更新）；`large` 配置完整保留，`small`（31.8M）可作对照（plan 第 6.3 节、DEVLOG 61）。
 - **奖励**：初始用 Zero-Search 数值——每层 +0.01、精英 +0.02、Boss +0.1、通关 +1、死亡 −0.1、血量势函数 0.1；**2026-11-24 起通关改为 +1.6**（配合每层折扣 0.99，DEVLOG 53）；全部是参数，**奖励项要能随时加**。
-- **练习战**：40% 环境只打单场战斗（从整局存下的战斗开始快照读档、每次重新打乱隐藏随机）；输 −0.1，赢用战后状态的价值估计结算；抽样权重 Boss 6、精英 3、普通 1，再按最近死亡率和掉血加权。
+- **练习战**：40% 环境只打单场战斗（从整局存下的战斗开始快照读档、每次重新打乱隐藏随机）；输 −0.1，赢用战后状态的价值估计结算；初始抽样权重 Boss 6、精英 3、普通 1，**2026-12-02 起扩容至 1,584/进程并改为按三幕与 A10 终局双 Boss 独立分桶的两阶段自动达标课程**（整局不截断，按 `0.05 + 2×死亡率 + 掉血比` 动态把算力集中到未达 99% 人类高手线的一幕精英及高死亡率的二、三幕精英/Boss，见 DEVLOG 64）。
 - **防卡死 / 防循环**：敌人血量合计 20 个玩家回合没创新低判负、一回合内回到同一局面强制结束回合、一局最多 5,000 决策、判负记 −0.1；**这些规则属于 AI 驱动层**（训练和上线同一份代码），不改模拟器和游戏（DEVLOG 第 26 节）。
 - **价值头**：标量；原三个 Boss 概率留作辅助输出。**价值函数看不看隐藏信息做成开关**，先用只看公开信息的版本。
 - **观察**：做清单 A–E（F 暂不做）；**观察空间要能变**（`FEATURE_VERSION` 写入检查点，不符拒绝加载）；招式预测带概率；事件只给文字里写明的结果；卡牌稀有度保底计数可以给；**2026-11-29 起事件与先古选项的公开物品和数值提示已全部补齐，8 位先古统一走遗物实体直连**（DEVLOG 62）。
@@ -26,13 +26,19 @@
 
 ### 0.2 已办
 
-**模拟器 `sim/`（ruleset `native-41cef1ea-port-v31`，快照 v20）**——全部是对照原生源码移植并自测，**不是原生 DLL 执行对拍**（例外见“原生对照”）：
+**模拟器 `sim/`（ruleset `native-41cef1ea-port-v37`，快照 v20）**——全部是对照原生源码移植并自测，**不是原生 DLL 执行对拍**（例外见“原生对照”）：
 - 随机数机制与各随机流种子（DEVLOG 6）；怪物生成、血量、阵容、招式状态机、招式效果、敌人顺序、召唤位置（v9，DEVLOG 7–9）；Boss / 精英特殊机制（v10，DEVLOG 10）；怪物机制与回合触发全部钩子、怪物施加的 68 种能力（v17，DEVLOG 21）。
 - 基础注册（v13）：卡牌、遗物、药水、事件、先古、怪物、遭遇的身份和静态属性与真实 DLL 导出一致，C++ 整数 ID 由 `registry_identity_lock.json` 锁定（DEVLOG 13，`docs/registry-audit.md`）。
 - 全怪物数值（v14）：107 个怪物在 A0/7/8/9/10 的血量、伤害、次数与 DLL 3,215 次比较 0 未解释差异（DEVLOG 14，`docs/monster-number-audit.md`）。
 - 局内概率与生成（v15）：问号房、各类奖励、遭遇与事件抽取、商店、宝箱、地图、A1–A10 局外效果；默认全解锁进度（DEVLOG 18）。
 - 事件：57 个出现条件、全部选项效果（v16、v18，DEVLOG 19、22）。
 - 铁甲可得 265 件遗物逐件核对，修正 19 件（v19，DEVLOG 23）。
+- v37：**战斗外复查**（DEVLOG 71）：遭遇池顺序/标签、事件池顺序脚本比对 0 差异；修 Punch Off / Slippery Bridge 早一层出现（事件在当前层计入前判定）、Maw Bank 与 Planisphere 改为进房后结算（不再影响事件的金币/血量门槛）；问号房、奖励、地图数量、商店一致。
+- v36：**共用底层第二轮**（DEVLOG 70）：出牌“消耗还是进弃牌堆”在打出前决定（Razor Tooth 升级去掉消耗的牌仍被消耗），Razor Tooth 每次打出都升级；回合结束先消耗虚无牌、再结算 Burn 等回合末牌（Feel No Pain 格挡先到）；全部附魔逐个核对（第一次进台账）；怪物能力 55 个全部核完。
+- v35：**共用底层逐块对照**（DEVLOG 69）：AoE 先打完所有目标再统一处理死亡（Kaiser Crab 一只钳子被 AoE 打死时，另一只的 Crab Rage 格挡不再挡下同一击）；敌人中毒每回合只结算一次且无视格挡（原来结算两次）；敌人格挡在敌人回合开始统一清空（Guardbot 给 Fabricator 的格挡保留）；“死后留场”和自爆算真正死亡；Illusion 死亡清全部非临时 debuff；Imbalanced 0 伤害边界。
+- v34：按训练日志死亡排名复查（DEVLOG 68）：Waterfall Giant 死后进入自爆只留 Steam Eruption（Weak 等不再削弱自爆）、Decimillipede 节段死后只留 Reattach（Bulk 力量、Weak、Vulnerable、中毒清除）、The Lost / The Forgotten 被 Artifact 挡掉的偷取不再在死亡时返还；Stock、Hatch、Minion 逐行一致；Illusion 死亡清 debuff 不全记为 open。
+- v33：**只由怪物施加的 55 个能力逐行核对**（DEVLOG 67）：修 Hardened Shell 额度在敌人回合开始也重置、Galvanic 伤害可被格挡、随机目标攻击牌（Sword Boomerang 等）不再让 Kaiser Crab 战里的玩家转身且自动打出时不多抽随机目标；12 个复活/召唤类只读了原生、未逐行对照。
+- v32：**玩家一侧 92 个能力（Powers）逐行核对**（DEVLOG 66，台账 `docs/item-audit.json` 的 `power` 类别）：通用施加/叠加/Artifact 规则与原生一致；修正 Hellraiser 自动打出的 Strike 仍要触发 Confused 重抽费用和 Chains of Binding；2 处“按获得先后触发”的顺序差异记为 open（Rolling Boulder 与 Crimson Mantle/Inferno、Rebound 与 Nostalgia），影响小暂不修。
 - v31：**全部 299 件遗物逐行核对**（原生类与模拟器代码并排，逐件结论记在 `docs/item-audit.json`）：251 件一致、11 件修正（含审卡牌时发现的 Archaic Tooth；Tungsten Rod / Beating Remnant 按遗物栏顺序、三种蛋让商店牌上架即升级、Ringing Triangle 不再是能力、Snecko Eye 施加可见的 Confused、Pael's Legion 整次出牌翻倍、Brilliant Scarf 星星费用），35 件为其他职业专属未实现（DEVLOG 58）。工具 `sim/tools/item_side_by_side.py`、`item_audit_mark.py` 供以后游戏更新时逐件重查。
 - v31（续）：**全部 595 张卡牌、65 种药水逐行核对**（DEVLOG 59）：卡牌 551 一致、7 修正（X=0 攻击仍消耗活力、单层能力照样累加层数、Shiv / Sovereign Blade 的动态目标、Primal Force 的变形通知等）、37 张多人专属；药水 52 一致、无新问题。审卡时发现 Archaic Tooth 应是完整变形流程，已改。
 - v30：铁甲可得 265 件遗物按“原生钩子 ↔ 模拟器位置”复查（只是时机层面；逐行核对效果的约 45 件，DEVLOG 56）；修 Tea of Discourtesy（Dazed 随机插入而非置顶）、Fur Coat 目标，以及 5 件遗物加牌时缺的生成牌通知（Radiant Pearl、Vexing Puzzlebox、Music Box、Burning Sticks、Biiig Hug）；Fur Coat 只比坐标、后续幕坐标重合（偶尔第三幕 Boss）也变 1 血是原生行为，保留（DEVLOG 55、56）。
@@ -89,6 +95,8 @@
 
 **5090 第五轮主力 `medium`（2026-11-30 至 12-01，训练机 `runs/5090-medium1`，DEVLOG 64）**：v31 + `FEATURE_VERSION=13`、`--size medium --machine 5090`（69.4M），跨 3 次续训跑完 **482 次更新、32.27 小时、3,160 万决策**，0 报错。显存彻底稳在 `peak_reserved = 4.35–4.37 GiB / 23.86 GiB`，速度恒定约 4.0 分钟/更新（~98 万决策/小时）。`u1→u305` 平均层数 `3.6 → 22.5–23.1`、进第 2 幕达 `50%–54%`；`u306→u482` 在 `21–24` 层横盘（最高 `24.13` 层、7.1% 进第 3 幕，十余次打进第 49/50 层 A10 终局第 2 个 Boss，整局 `win_rate=0`）。定位出拖慢突破二、三幕与精英胜率的机制原因并于 **2026-12-01（DEVLOG 64）修复**：① 实测压缩快照仅 ~10–14 KB（纯 CPU 内存），将 `PracticePool` 扩容约 4 倍至 1,584/进程（6 进程共 ~115 MB）并拆为按 `(幕数, 房间槽位)` 独立的 10 个环形桶（含 A10 终局第 2 个 Boss 专桶 `(2, "boss2")`，加大三幕精英席位 `160/200/160`），改为“桶级课程权重 × 桶内单场难度 `0.05 + 2×死亡率 + 掉血比`”的两阶段不截断自动达标课程（缓冲区扩容只增牌组多样性、不稀释新桶）；② 熵衰减由 `0.01→0.001 / 3000` 校准为 `0.006→0.001 / 1500`，压制 `u305` 后熵从 `0.65` 向 `0.80` 的反弹；检查点与 `runs/5090-medium1` 直接兼容续训。
 
+**第五轮续训到 `u813`（2026-12-02 至 12-03，DEVLOG 65）**：`u511` 起用 DEVLOG 64 代码，累计 58.3 小时、5,331 万样本，0 报错。平均层数 21.8 → 23.8–24.9，进第 3 幕 3.4% → 7–10%，**首次通关 2 局**（`u689`、`u736`，约 3 万局中 2 局）。熵仍 0.68–0.80，未到预期的 0.45–0.65。**练习战算力错位**：第 3 幕 Boss 桶占约 39% 练习、胜率始终 5–7% 不涨；实际整局 31% 死在第 1 幕 Boss，它只分到 8%（原因是权重随死亡率单调增）。速度降到约 4.8 分钟/更新（局变长、牌组变大，非显存）。`u744` 有 1 局 `no_actions`（非终局无动作），种子未写进日志。
+
 **训练框架补完（2026-11-22，DEVLOG 38，只在本机 CPU 小网络验证，未上 GPU）**：
 - 练习战（`--practice`，默认 0.4）：存“进战斗前一刻”的状态，读档后只换战斗随机流、走原本的开战流程，所以起手牌、怪物血量、意图都重新随机；不用旧的 `resample_hidden`（它不换起手牌，还会打乱公开的弃牌堆）；2026-12-01 起按幕与终局双 Boss 独立分桶（DEVLOG 64）。
 - 价值函数看隐藏信息（`--value-hidden`，默认关）：第一版只看抽牌堆顶 10 张的顺序，策略读不到。
@@ -96,15 +104,15 @@
 
 **测试现状**：C++ 65/65、训练 Python 115 通过 + 1 跳过（需 CUDA 的 BF16 测试）、parity 109 项通过（2026-12-01）；注册表、怪物数值、卡牌编码三项审计通过；63 个 C++ 测试程序在本机 clang 的 AddressSanitizer + UBSan 下干净（训练机 g++ 未复测）。
 
-**提交状态（2026-11-30 本地核实）**：当前 `v111_SF2` 为 `6083d3c`（修复 CUDA 默认设备索引），本次开始时工作区干净。DEVLOG 63 的原生测速工具、宿主就绪检查及文档尚未提交；本次没有改 `sim/` 或 `train/`。仍由用户自行提交；未联网刷新远程，不将本地跟踪引用视为远程实时状态。
+**提交状态（2026-12-03 本地核实）**：`v111_SF2` 最新提交 `c13a78a`（DEVLOG 64 练习池扩容与课程，已提交）。工作区仍未提交：DEVLOG 63 的 `parity/` 原生测速工具、宿主就绪检查与 `docs/headless-benchmark.json`，DEVLOG 65 与本文件的文档更新，DEVLOG 65 后续的 `train/spire_rl/rollout.py`、`ppo.py` 练习配比与异常局记录，以及 DEVLOG 66–71 的模拟器 v32–v37（`sim/` 有改动，提交后需同步 `v111_simulator`）。仍由用户自行提交；未联网刷新远程。
 
 ### 0.3 缺口
 
 #### 0.3.1 模拟器规则（已知、未修，均为源码对照所见）
 - 遗物：全部 299 件已逐行核对（DEVLOG 58，`docs/item-audit.json`）。仍未做：受到伤害后 / 洗牌后 / 使用药水后 / 开战三段钩子没拆（核对过顺序不影响结果）；Self-Forming Clay 在原生是一个能力，模拟器用遗物计数表示（时机已对，观察里显示方式不同）；其他职业的 35 件遗物未实现（铁甲拿不到；以后重放静默 / 储君对局前必须实现）。
-- **能力（Powers）没有逐个核对**：原生 268 个能力类（约 1.2 万行）。卡牌、遗物核对只确认了“给什么能力、给几层”，能力自己的触发时机、数值、层数变化、何时消失没有逐行比；怪物施加的 68 种在 v17（DEVLOG 21）核过一轮。DEVLOG 59 的两处修正（0 段攻击消耗活力、单层能力照样累加）都在能力这一层，说明这里还可能有同类差异。**这是读代码核对里最大的剩余空白**（待办 4）。
+- **能力（Powers）**：原生 268 个能力类。玩家一侧 92 个已逐行核对（DEVLOG 66）：1 处修正、2 处顺序差异 open（同一钩子多个能力原生按获得先后触发，模拟器固定顺序）。只由怪物施加的 55 个已逐行核 43 个（DEVLOG 67，3 处修正），其余 12 个复活/召唤类已在 DEVLOG 68–70 全部核完；其他职业 107 个未核。B 预览审计在 Mayhem 局里的少量“出牌后结束回合掉血”不一致已查清：是下回合开始 Mayhem 自动打出抽牌堆顶的 Breakthrough 自伤，在预览口径之外，审计排除表漏了 Mayhem，模拟器与预览都没错（DEVLOG 67 补查）。
 - 卡牌 / 药水核对的未覆盖项（DEVLOG 59，台账 `docs/item-audit.json`）：Mad Science 的各附加效果只沿用 v27，没有逐个重推；静默的 Twisted Funnel、其他职业药水 Cosmic Concoction / Ghost in a Jar 已实现但未逐行复查；其他职业 10 种药水（Bone Brew、Cunning、Essence of Darkness、Focus、King's Courage、Poison、Potion of Capacity、Potion of Doom、Pot of Ghouls、Star）未实现、在模拟器里没有效果（铁甲拿不到）。
-- 共用底层（伤害 / 格挡计算、回合流程、抽牌洗牌、附魔、充能球、Osty）修过多轮，但没有作为整体系统逐行核对；怪物行为细节、事件、生成概率是 v14–v18 的核对结果，之后没有重查。
+- 共用底层：死亡（`CreatureCmd.Kill`）、伤害（`CreatureCmd.Damage` / `AttackCommand`）、能力施加、敌人回合流程、抽牌洗牌已按原生入口逐块对照（DEVLOG 69，修 6 处）；附魔、充能球、Osty 未整体核对；怪物行为细节、事件、生成概率是 v14–v18 的核对结果，之后没有重查。
 - 其他小项：卡牌奖励某稀有度抽空时的回退顺序与原生不同（铁甲池碰不到）；第一局教学固定顺序未建模（默认进度不触发）。
 - 冒烟脚本的假失败（DEVLOG 59）：`smoke_full_runs.py` 塞遗物模式在卡牌选择挂起时直接 `add_relic`，遗物进了待领取队列却没从遗物袋取出，随后 Large Capsule 又抽到它而报错（种子 2175，Pendulum）。正常游戏不会出现；脚本以后可改成塞遗物前先从袋里移除，或挂起时不塞。
 
@@ -134,13 +142,13 @@
 - 价值函数“隐藏信息”第一版只看抽牌堆顶 10 张，是否做成更强的全知版本等网络架构讨论后由用户定；效果未验证，默认关闭。
 - 第一轮日志里的 1 局异常 `Finished card identity capacity`：v27 起这张表只记 Fetch，不会再由普通出牌触发（DEVLOG 46）。那局为什么一回合出现 160 张以上不同的牌**仍未查清**（DEVLOG 39）；新日志的异常会带种子，再出现可重放。
 - `native_step3_events` 的 `-11`：本机确认是测试程序栈不够，`sim/build.py` 已提高测试栈（DEVLOG 40），**训练机 g++ 未复测**。
-- 第二、三、四轮更新变慢（DEVLOG 47、57、61）：**已确认是显存溢出与缓存池碎片**（第四轮 `peak_allocated` 仅 11.4 GiB，碎片使 `peak_reserved` 达 25.1 GiB > 23.86 GiB）；DEVLOG 61 已加 `expandable_segments:True`、`--max-vram-frac 0.92`、16 对齐、候选数 `C` 限流与 CPU EMA，待在 5090 上按新 `runbook.md` 实测确认。
-- 网络端复查（DEVLOG 49、61）：① 输入归一化**已做**（DEVLOG 50，FEATURE_VERSION 12）；② 价值目标归一化 + PopArt 输出层平滑缩放**已做**（DEVLOG 51、61）；③ 两层时间尺度优势（战斗内 GAE + 局外半马尔可夫 GAE）、折扣按层数 0.99、分组标准化**已做**（DEVLOG 52，`--credit flat` 保留旧做法）。
+- 第二、三、四轮更新变慢（DEVLOG 47、57、61）：**已确认是显存溢出与缓存池碎片**（第四轮 `peak_allocated` 仅 11.4 GiB，碎片使 `peak_reserved` 达 25.1 GiB > 23.86 GiB）；DEVLOG 61 加了 `expandable_segments:True`、`--max-vram-frac 0.92`、16 对齐、候选数 `C` 限流与 CPU EMA，**已在第五轮 `runs/5090-medium1` 连续 32.3 小时 / 482 次更新中实测确认彻底解决**（`peak_reserved` 全程稳在 4.35–4.37 GiB，每轮稳定约 4.0 分钟，DEVLOG 64）。
+- 网络端复查（DEVLOG 49、61、64）：① 输入归一化**已做**（DEVLOG 50，FEATURE_VERSION 12）；② 价值目标归一化 + PopArt 输出层平滑缩放**已做**（DEVLOG 51、61）；③ 两层时间尺度优势（战斗内 GAE + 局外半马尔可夫 GAE）、折扣按层数 0.99、分组标准化**已做**（DEVLOG 52，`--credit flat` 保留旧做法）；④ 练习战按幕/终局双 Boss 独立分桶与自动达标课程、熵衰减校准（`0.006→0.001 / 1500`）**已做**（DEVLOG 64）。
 
 ### 0.4 待办（按顺序）
-1. **（用户）按更新后的 [docs/runbook.md](docs/runbook.md) 在 5090 / Colab L4 上测速并跑主力 `medium`（69M）**（用户 2026-11-29 定，不再用 A100）：同步代码编译核对版本（`v31`, `FEATURE_VERSION=13`）→ `--bench` 测速与显存检查 → 5090 本地训 `medium`、Colab L4 挂载 Google Drive 独立跑对照或接力续训 → 1,000 种子评估。提交时 v27–v31 与 DEVLOG 61–62 一起提交；发布时同步 `v111_simulator`。
-2. **结果分析**（收到日志后）：检查 `peak_reserved`、`free_after`、每秒决策数、`floor_mean`、练习战精英/Boss 胜率、`value_ev_macro` 和评估胜率。
-3. ~~遗物、卡牌、药水逐行核对~~ 已完成（DEVLOG 58–59，`docs/item-audit.json`）。**下一步：能力（Powers）逐个核对**（用户 2026-11-25 同意，择时开始；本机可做，估计连续 3–5 小时）：玩家一侧能力优先，方法同 DEVLOG 58–59，结论写进同一台账的 `power` 类别（`item_side_by_side.py power <NAME>_POWER` 已支持并排查看；`item_audit_mark.py power ...` 已支持）。剩余：其他职业 35 件遗物、10 种药水未实现（铁甲拿不到），重放其他职业对局前要补。
+1. **（用户）在 5090 上同步 `v37` 模拟器与 DEVLOG 65–71 代码，重新编译 C++ 扩展后无缝续训 `runs/5090-medium1`**（[docs/runbook.md](docs/runbook.md)）：`sim/` 有规则修复，拉取后**必须先跑 `CXX=g++ python sim/build.py --test --jobs 4`** 确认打印 `native-41cef1ea-port-v37 13`；观察与快照版本未变，检查点与 `runs/5090-medium1`（当前已跑至 `u813`）100% 兼容，可先用 `evaluate.py` 测 `ema.pt` 再原命令续训。提交 `v111_SF2` 后若需对外发布模拟器，再提取 `sim/` 子集同步 `v111_simulator`。
+2. **练习战权重调整**（DEVLOG 65 已分析到 `u813`，待用户定）：把算力从几乎打不赢的第 3 幕 Boss 挪回第 1 幕 Boss 与第 2 幕（按可学性或实际死亡占比加权，或给单桶加占比上限）；同时让 `log.jsonl` 记下 `no_actions` / `stall` 局的种子以便重放。
+3. ~~遗物、卡牌、药水、玩家一侧能力逐行核对~~ 已完成（DEVLOG 58–59、66，`docs/item-audit.json`）。怪物一侧能力已核（DEVLOG 67）。DEVLOG 68 按死亡排名复查修 3 处（v34），DEVLOG 69 共用底层逐块对照修 6 处（v35）。DEVLOG 70 第二轮修 2 处（v36）。DEVLOG 71 战斗外复查修 2 处（v37）。可选下一步：事件选项效果逐个复查；充能球、Osty（铁甲用不到）。剩余：其他职业 35 件遗物、10 种药水未实现（铁甲拿不到），重放其他职业对局前要补。
 4. 原生端欠账（0.3.3），在上线原生客户端之前完成。
 5. 原生对照扩大：奖励、商店、遗物选牌、药水、复活场景；用户计划提供几十局 AlphaDefect 静默/储君对局记录，到时在模拟器里重放核对。
 
@@ -235,5 +243,5 @@ KMP_DUPLICATE_LIB_OK=TRUE PYTHONPATH=.:train $PY -m parity.card_encoding_audit -
 模拟器子集可独立编译并跑 C++ 固定样例测试、`sim/tools/audit_monster_numbers.py`；准备阶段已在隔离目录重新编译，51/51 C++ 测试通过。完整注册审计 `audit_native_registry.py` 依赖 `train/spire_rl/public_catalog.json`，应在完整工作区执行；重新生成原生内容还需要本地 `artifacts/native-source/`。
 
 - 目标原生：`v0.111.0 / 41cef1ea`，DLL SHA-256 `9cb4f1ad8c9f284aa8fec3122ffd6d780bbf543d875c817abdd12ff63fbf12b4`。
-- 模拟器 ruleset `native-41cef1ea-port-v31`；宏观观察 `MACRO_OBS_VERSION=4`（96 列）；战斗实体观察 `COMBAT_OBS_VERSION=5`（112 列）；扁平公开观察 `PUBLIC_OBS_VERSION=19`（v19 起遗物上限 64）；`ACTION_SCHEMA_VERSION=15`；快照 v20（v20 起遗物数组 64 格，含 v29 的回合流程额外回合标记与 Lord's Parasol 购买进度；v19 起每敌人出牌状态覆盖 6 个敌人槽位；v18 起 Unmovable 计数改为本回合 / 本次出牌的获得格挡记录数；v17 起 Fur Coat 标记坐标等遗物状态；v16 起 Goopy 写回牌组的状态；v15 起逃跑金币比例状态；v14 起 CurlUp 来源 UID 和 Aeonglass CardsLeft 使用空闲辅助槽；旧快照拒绝）。**默认 `NativeProgressContext` 是全解锁老玩家**（用户 2026-11-18 指定），`init` / `init_seed` 的第一幕按原生在 Overgrowth / Underdocks 间各 50%；需要固定第一幕或复现旧录制时用 `init_seed_with_context(种子, 进阶, 第一幕, progress)`。公共双端契约 `spire.public/1`，**`public_obs.FEATURE_VERSION=13`**（检查点记录，不符拒绝加载）；实体行 `NUM=768` 列，动作候选行 `CAND_NUM=544` 列（语义描述字节上限 495），各新增特征的列位置见 `docs/observation-checklist.md` 末尾“编码布局”；它是独立新布局，旧网络默认仍使用 legacy 布局，新模型需设置 `UnifiedNetConfig(observation_schema="spire.public/1")`。敌人上限 6；观察新字段只追加在行尾，宏观卡片进度固定放 `num[78]`，保留 `num[79]` 的选中标记。`train/spire_rl/obs.py` 仍按固定下标读玩家行。`CARD_COUNT=597`（含 INVALID 与保留的 Grapple 槽），`Card` 仍为 304 字节。
+- 模拟器 ruleset `native-41cef1ea-port-v37`；宏观观察 `MACRO_OBS_VERSION=4`（96 列）；战斗实体观察 `COMBAT_OBS_VERSION=5`（112 列）；扁平公开观察 `PUBLIC_OBS_VERSION=19`（v19 起遗物上限 64）；`ACTION_SCHEMA_VERSION=15`；快照 v20（v20 起遗物数组 64 格，含 v29 的回合流程额外回合标记与 Lord's Parasol 购买进度；v19 起每敌人出牌状态覆盖 6 个敌人槽位；v18 起 Unmovable 计数改为本回合 / 本次出牌的获得格挡记录数；v17 起 Fur Coat 标记坐标等遗物状态；v16 起 Goopy 写回牌组的状态；v15 起逃跑金币比例状态；v14 起 CurlUp 来源 UID 和 Aeonglass CardsLeft 使用空闲辅助槽；旧快照拒绝）。**默认 `NativeProgressContext` 是全解锁老玩家**（用户 2026-11-18 指定），`init` / `init_seed` 的第一幕按原生在 Overgrowth / Underdocks 间各 50%；需要固定第一幕或复现旧录制时用 `init_seed_with_context(种子, 进阶, 第一幕, progress)`。公共双端契约 `spire.public/1`，**`public_obs.FEATURE_VERSION=13`**（检查点记录，不符拒绝加载）；实体行 `NUM=768` 列，动作候选行 `CAND_NUM=544` 列（语义描述字节上限 495），各新增特征的列位置见 `docs/observation-checklist.md` 末尾“编码布局”；它是独立新布局，旧网络默认仍使用 legacy 布局，新模型需设置 `UnifiedNetConfig(observation_schema="spire.public/1")`。敌人上限 6；观察新字段只追加在行尾，宏观卡片进度固定放 `num[78]`，保留 `num[79]` 的选中标记。`train/spire_rl/obs.py` 仍按固定下标读玩家行。`CARD_COUNT=597`（含 INVALID 与保留的 Grapple 槽），`Card` 仍为 304 字节。
 - 模拟器的已知差异和未验证部分见 DEVLOG 第 2.4、11–14 节：**没有完成整局原生对照**；怪物 A8/A9 数值边界已核对；v15 按源码核对了 A1–A7、A10 的局外效果（A6 删牌价已修）。当前最强真实战斗执行证据仍为单个种子从 Neow 到首战、领奖并回地图的 31 步完整公共契约对照。

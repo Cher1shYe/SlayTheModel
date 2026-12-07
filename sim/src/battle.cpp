@@ -547,6 +547,31 @@ void BattleContext::draw_cards(int count, bool fromHandDraw) {
         if (player_power(PowerId::HELLRAISER) > 0 && card_is_strike(c)) {
             // HellraiserPower.AfterCardDrawnEarly -> CardCmd.AutoPlay.
             auto_play_random(c, false);
+            // Hook.AfterCardDrawn still runs for the auto-played card after the Early
+            // phase, wherever it now is. ConfusedPower and ChainsOfBindingPower do not
+            // check its pile (Slither does: it needs the card in hand).
+            if (outcome == Outcome::UNDECIDED) {
+                Card *played = nullptr;
+                Card *piles[] = {hand, draw, discard, exhaust, playPile};
+                const int counts[] = {handCount, drawCount, discardCount, exhaustCount, playCount};
+                for (int p = 0; p < 5 && !played; ++p)
+                    for (int i = 0; i < counts[p]; ++i)
+                        if (piles[p][i].uid == c.uid) { played = &piles[p][i]; break; }
+                if (played) {
+                    if (player_power(PowerId::CONFUSED) > 0) {
+                        const CardDef &d = card_def(played->id);
+                        const int canonical = played->upgraded ? d.costUp : d.cost;
+                        if (canonical >= 0)
+                            card_modify_cost(*played, energyCostRng.next_int(0, 3), true, 0);
+                    }
+                    if (!inMonsterTurn && player_power(PowerId::CHAINS_OF_BINDING) > 0 &&
+                        boundAfflictedThisTurn < player_power(PowerId::CHAINS_OF_BINDING) &&
+                        !played->bound && played->galvanized == 0 && played->tainted == 0 && !played->hexed) {
+                        played->bound = true;
+                        ++boundAfflictedThisTurn;
+                    }
+                }
+            }
             continue;
         }
         // ConfusedPower.AfterCardDrawn (Snecko Eye): every drawn card with a
@@ -957,8 +982,9 @@ void BattleContext::attack_all(int base, int hits, bool powered) {
         const int n = living_enemies(targets);
         for (int k = 0; k < n && outcome == Outcome::UNDECIDED; ++k) {
             const int i = targets[k];
-            if (monsters[i].alive) damage_monster(i, calc_player_damage(base, i, powered), true, powered);
+            if (monsters[i].alive) damage_monster(i, calc_player_damage(base, i, powered), true, powered, false, true);
         }
+        resolve_deferred_deaths(targets, n);
     }
 }
 
@@ -989,11 +1015,12 @@ void BattleContext::attack_all_from_card(Card &card, double base, int hits) {
         for (int k = 0; k < n; ++k) {
             const int i = targets[k];
             if (!monsters[i].alive) continue;
-            const DamageDealt result = damage_monster(i, calc_player_damage(b, i, true, &card), true, true);
+            const DamageDealt result = damage_monster(i, calc_player_damage(b, i, true, &card), true, true, false, true);
             remember_curl_up_card(monsters[i], card);
             if (!firstHitSeen[i]) unblocked[i] = result.unblocked > 0;
             firstHitSeen[i] = true;
         }
+        resolve_deferred_deaths(targets, n);
     }
     for (int i = 0; i < monsterCount; ++i) trigger_skittish(i, unblocked[i]);
 }
@@ -1037,12 +1064,13 @@ bool BattleContext::attack_from_card(Card &card, int target, double base, int hi
             for (int k = 0; k < n; ++k) {
                 const int i = targets[k];
                 if (!monsters[i].alive || outcome != Outcome::UNDECIDED) continue;
-                const DamageDealt result = damage_monster(i, calc_player_damage(b, i, true, &card), true, true);
+                const DamageDealt result = damage_monster(i, calc_player_damage(b, i, true, &card), true, true, false, true);
                 remember_curl_up_card(monsters[i], card);
                 if (!firstHitSeen[i]) unblocked[i] = result.unblocked > 0;
             firstHitSeen[i] = true;
                 killed |= result.wasKilled;
             }
+            resolve_deferred_deaths(targets, n);
         } else {
             if (target < 0 || target >= monsterCount || !monsters[target].alive) return killed;
             const DamageDealt result = damage_monster(target, calc_player_damage(b, target, true, &card), true, true);
@@ -1202,8 +1230,10 @@ void BattleContext::monster_attack_player(int monsterIdx, int base) {
     }
     const int blockBefore = player.block;
     const int unblocked = damage_player(dmg, false, true);
+    // DamageResult.WasFullyBlocked: not Unblockable, block was involved (blocked damage or
+    // block left), and no HP lost -- a 0-damage hit into block counts too.
     const bool fullyBlocked =
-        (blockBefore > 0 || player.block > 0) && unblocked == 0 && dmg > 0;
+        (blockBefore > 0 || player.block > 0) && unblocked == 0;
     regent_after_player_attacked(*this, monsterIdx, std::max(0, blockBefore - player.block));
     if (outcome != Outcome::UNDECIDED) return;
     if (outcome == Outcome::UNDECIDED && fullyBlocked &&
@@ -2085,8 +2115,9 @@ bool BattleContext::play_card(int handIdx, int target) {
 
 void BattleContext::begin_play(const Card &cardIn, int target, bool autoPlay, bool forceExhaust,
                                int energySpent, int starsSpent) {
-    if (card_target_now(cardIn) == TargetType::ENEMY ||
-        card_target_now(cardIn) == TargetType::RANDOM_ENEMY) {
+    // SurroundedPower.BeforeCardPlayed turns only toward CardPlay.Target, which is null for
+    // RandomEnemy cards (their targets are rolled inside OnPlay).
+    if (card_target_now(cardIn) == TargetType::ENEMY) {
         face_surrounded_target(target);
     }
     activePlay = ActivePlay();
@@ -2110,6 +2141,10 @@ void BattleContext::begin_play(const Card &cardIn, int target, bool autoPlay, bo
     const bool toDiscard = !activePlay.dupe && !card_is_power(card) && !forceExhaust && !card_exhausts(*this, card);
     const bool discardResult = toDiscard && card.id != CardId::PARTICLE_WALL && card.id != CardId::SHINING_STRIKE;
     if (toDiscard && card.id == CardId::SHINING_STRIKE) activePlay.resultsToDraw = true;
+    // GetResultLocationForCardPlay / ModifyCardPlayResultLocation (Corruption) run once,
+    // before OnPlay: a card that loses Exhaust during the play (Razor Tooth upgrading
+    // Discovery, Secret Weapon, ...) is still exhausted, and one that gains it is not.
+    if (!activePlay.dupe && !card_is_power(card) && card_exhausts(*this, card)) activePlay.forceExhaust = true;
     if (player_power(PowerId::NOSTALGIA) > 0 && (card_is_attack(card) || card_is_skill(card)) && discardResult &&
         attackSkillPlaysThisTurn < player_power(PowerId::NOSTALGIA)) {
         activePlay.resultsToDraw = true;
@@ -2359,10 +2394,7 @@ void BattleContext::finish_active_play() {
         return;  // already queued in returnNextTurn
     }
     Card played = card;
-    if (relic_has(*this, RelicId::RAZOR_TOOTH) &&
-        (card_is_attack(played) || card_is_skill(played)) && card_upgradable(played)) {
-        card_apply_upgrade(played);
-    }
+    // Razor Tooth upgrades in Hook.AfterCardPlayed, once per play iteration (relics_card_played).
     // EnergyCost.AfterCardPlayedCleanup happens once, after all plays.
     card_restore_cost(played);
     card_clear_cost_modifiers(played,4);
@@ -2377,11 +2409,12 @@ void BattleContext::finish_active_play() {
         add_card_to_draw_top(played);
         return;
     }
-    if (!dupe && played.id == CardId::PARTICLE_WALL && !exhaustIt && !card_exhausts(*this, played)) {
+    if (!dupe && played.id == CardId::PARTICLE_WALL && !exhaustIt) {
         add_card_to_hand(played);
         return;
     }
-    if (exhaustIt || card_exhausts(*this, played)) move_to_exhaust(played);
+    // The result pile was fixed before the play (begin_play).
+    if (exhaustIt) move_to_exhaust(played);
     else move_to_discard(played);
     check_outcome();
 }
@@ -2402,10 +2435,11 @@ void BattleContext::after_card_played(const Card &card) {
         add_player_power(PowerId::STRENGTH, pendingRupture);
         pendingRupture = 0;
     }
-    // Galvanized affliction: the owner takes the Galvanic amount after playing
-    // the afflicted Power card.
+    // GalvanicPower.AfterCardPlayed: the owner takes the Galvanic amount after playing
+    // the afflicted Power card. ValueProp.Unpowered | Move, no Unblockable: block
+    // absorbs it; no card source, so Rupture triggers at once.
     if (card.galvanized > 0) {
-        damage_player(card.galvanized, true, false);
+        damage_player(card.galvanized, false, false, false);
         if (outcome != Outcome::UNDECIDED) return;
     }
     {

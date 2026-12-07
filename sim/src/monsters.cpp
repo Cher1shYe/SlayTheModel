@@ -1,5 +1,6 @@
 #include "sts2/monsters.h"
 #include "sts2/relics.h"
+#include "sts2/necrobinder.h"
 
 #include <cstring>
 
@@ -807,15 +808,18 @@ static void perform_ops(BattleContext &bc, Monster &m, int selfIdx, const MonSta
                 int amount = useDeadly ? op.deadlyAmount : op.b;
                 // ShrinkerBeetle applies Shrink -1: a negative amount is permanent
                 // (ShrinkPower.IsInfinite) until the applier dies.
-                if (amount < 0 && pid == PowerId::STRENGTH &&
-                    power_ref(m, PowerId::POSSESS_STRENGTH) > 0) {
-                    m.aux[0] = static_cast<std::int16_t>(m.aux[0] - amount);
-                }
-                if (amount < 0 && pid == PowerId::DEXTERITY &&
-                    power_ref(m, PowerId::POSSESS_SPEED) > 0) {
-                    m.aux[0] = static_cast<std::int16_t>(m.aux[0] - amount);
-                }
+                // Possess{Strength,Speed}Power.AfterPowerAmountChanged records the
+                // change that actually happened: a reduction stopped by Artifact is
+                // not stolen and is not given back when the owner dies.
+                const bool possess =
+                    (pid == PowerId::STRENGTH && power_ref(m, PowerId::POSSESS_STRENGTH) > 0) ||
+                    (pid == PowerId::DEXTERITY && power_ref(m, PowerId::POSSESS_SPEED) > 0);
+                const int before = possess ? bc.player_power(pid) : 0;
                 bc.add_player_power(pid, amount);
+                if (possess) {
+                    const int changed = bc.player_power(pid) - before;
+                    if (changed < 0) m.aux[0] = static_cast<std::int16_t>(m.aux[0] - changed);
+                }
                 break;
             }
             case OP_POWER_OTHER:
@@ -951,16 +955,10 @@ void monster_act(BattleContext &bc, Monster &m) {
         bc.check_outcome();
         return;
     }
-    if (power_ref(m, PowerId::BURROWED) <= 0) m.block = 0;
+    // Block clearing and Poison happen once for every enemy when the enemy side starts its
+    // turn (BattleContext::monster_turn), not when each enemy acts.
     ++m.turn;
     m.lastMove = m.move;
-
-    if (m.power[static_cast<int>(PowerId::POISON)] > 0) {
-        const int poison = m.power[static_cast<int>(PowerId::POISON)];
-        m.power[static_cast<int>(PowerId::POISON)] = std::max(0, poison - 1);
-        bc.damage_monster(selfIdx, poison);
-        if (!m.alive || bc.outcome != Outcome::UNDECIDED) return;
-    }
 
     const MonsterDef &def = monster_def(m.id);
     int local = m.reviving && def.reviveState != 255
@@ -1176,16 +1174,20 @@ void monster_act(BattleContext &bc, Monster &m) {
             }
         }
     }
+    // GasBomb.ExplodeMove / WaterfallGiant.ExplodeMove end in CreatureCmd.Kill(self):
+    // a full death, so every AfterDeath listener runs (Gremlin Horn, Melancholy, ...).
     if (acted && m.id == MonsterId::GAS_BOMB && local == 0) {
         m.alive = false;
         m.combatEndBlocker = false;
         relics_monster_died(bc);
+        necrobinder_after_death(bc, false);
     }
     if (acted && m.id == MonsterId::WATERFALL_GIANT && local == 7 && m.alive) {
         m.hp = 0;
         m.alive = false;
         m.combatEndBlocker = false;
         relics_monster_died(bc);
+        necrobinder_after_death(bc, false);
     }
 
     // Escape spells remove the creature (or make the Door's Doormaker phase

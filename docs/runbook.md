@@ -1,6 +1,6 @@
 # 训练手册（5090 / Colab L4）
 
-2026-12-01 更新。当前只用本地 **24 GB 笔记本 5090** 和 Google AI Pro 订阅自带的 **Colab L4（24 GB）**，不使用 A100。主力网络为 **`medium`（69M）**，`small`（32M）可做对照，`large`（218M）保留配置备查。所有命令直接复制即可。
+2026-12-05 更新。当前只用本地 **24 GB 笔记本 5090** 和 Google AI Pro 订阅自带的 **Colab L4（24 GB）**，不使用 A100。主力网络为 **`medium`（69M）**，`small`（32M）可做对照，`large`（218M）保留配置备查。所有命令直接复制即可。
 
 ---
 
@@ -19,7 +19,7 @@ python -m pytest -q train/tests
 
 **正常的样子：**
 - 编译末尾：`65/65 test programs passed`
-- 版本输出：`native-41cef1ea-port-v31 13`
+- 版本输出：`native-41cef1ea-port-v37 13`
 - 测试通过：`116 passed`（无 GPU 时为 `115 passed, 1 skipped`）
 
 > 首次设置提醒：Windows NVIDIA 控制面板 → 管理 3D 设置 → “CUDA - Sysmem Fallback Policy” 设为 **Prefer No Sysmem Fallback**（代码也已内置 `--max-vram-frac 0.92` 防溢出）。旧的无用运行目录可删掉腾空间：`rm -rf runs/5090-train4 runs/bench-micro runs/5090-large`。

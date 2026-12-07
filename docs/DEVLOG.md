@@ -1705,3 +1705,168 @@ Instant 在本次轨迹中累计耗时减少 **34.27%**，这是描述性结果�
    - `log.jsonl` 新增 `practice_by_act`（按 `act1`、`act2`、`act3` 分别记录 `normal`/`elite`/`boss` 练习场数与胜率），原 `practice` 汇总字段保持不变。
 
 **验证（本机 CPU）**：`train/tests` 115 通过 + 1 跳过（新增 `PracticePool` 跨幕防挤出、A10 终局双 Boss 独立保底、`fight_act` 与新熵衰减参数单测），`parity/tests` 109 项通过，C++ 65/65 未受影响。
+
+## 65. `runs/5090-medium1` 续训到 `u813` 的日志分析（2026-12-03，America/Los_Angeles；只做分析，未改代码）
+
+**数据**：训练机 `runs/5090-medium1/log.jsonl` 拷回本机，`u1–u813` 连续无断号；`sessions.jsonl` 共 4 次启动（`u0`、`u300`、`u511`、`u589`），`u511` 起是 DEVLOG 64 代码（`ent 0.006→0.001/1500`，日志从 `u512` 起带 `practice_by_act`）。累计 58.3 小时墙钟、5,331 万样本；全程 0 报错、0 练习战报错，`peak_reserved` 最高 4.46 GiB / 23.86 GiB。没有固定种子评估结果。
+
+**整局表现（25 次更新一窗，按局数加权）**：
+
+| 更新 | 平均层数 | 进第 2 幕 | 进第 3 幕 | 精英胜率 | Boss 胜率 | 熵 | 熵系数 | 分钟/更新 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 476–500（旧代码） | 21.80 | 47.5% | 3.4% | 82.6% | 49.3% | 0.773 | 0.0085 | 4.1 |
+| 526–550 | 22.54 | 49.4% | 5.4% | 83.1% | 51.1% | 0.762 | 0.0042 | 4.6 |
+| 651–675 | 23.13 | 51.4% | 6.3% | 84.5% | 51.2% | 0.770 | 0.0038 | 4.7 |
+| 776–800 | 24.85 | 59.1% | 9.8% | 85.5% | 56.3% | 0.692 | 0.0034 | 4.9 |
+| 801–813 | 23.82 | 53.7% | 7.2% | 84.5% | 52.4% | 0.681 | 0.0033 | 4.8 |
+
+- **首次通关**：`u689`、`u736` 各 1 局（`u511` 后约 3 万整局中 2 局，≈0.007%）。
+- `u511` 之后 24 层平台被缓慢打破（约 +2 层 / 300 次更新），进第 3 幕 3.4% → 7–10%。因为熵系数和练习课程同时改，无法拆分各自贡献。
+- 熵没有按 DEVLOG 64 预期落到 0.45–0.65：`u511–u760` 保持 0.72–0.80，到 `u800` 后才降到约 0.68。熵系数已减半，熵基本不动，说明当前熵主要不是熵奖励撑着的。
+
+**死在哪（`u713–u813`，16,968 局）**：第 1 幕 Boss（17 层）**31.2%**、第 2 幕非 Boss **26.6%**、第 2 幕 Boss 19.4%、第 1 幕非 Boss 13.4%、第 3 幕非 Boss 6.7%、第 3 幕 Boss 2.4%、终局第 2 个 Boss 0.3%。按房间：Boss 54%、精英 29%、普通 16%。最致命的遭遇：Kaiser Crab、Waterfall Giant（Boss）、Decimillipede（精英）、Knowledge Demon、Vantom、The Kin。
+
+**练习战算力分配与实际死因错位（较强怀疑是当前主要的效率问题）**：`u762–u811` 每次更新约 1,320 场练习，分配与胜率：
+
+| 桶 | 场/更新 | 占比 | 胜率（`u512–561` → `u762–811`） |
+| --- | --- | --- | --- |
+| 第 1 幕精英 | 58 | 4% | 89.5% → 91.9% |
+| 第 1 幕 Boss | 109 | 8% | 57.6% → 60.5% |
+| 第 2 幕精英 | 135 | 10% | 65.3% → 70.8% |
+| 第 2 幕 Boss | 201 | 15% | 20.0% → 28.4% |
+| 第 3 幕精英 | 215 | 16% | 46.8% → 54.8% |
+| 第 3 幕 Boss（含终局双 Boss） | 511 | **39%** | 6.3% → 5.7%（不涨） |
+| 各幕普通 | 93 | 7% | — |
+
+- 第 3 幕 Boss 吃掉近四成练习算力，250 次更新胜率始终约 5–7%；而实际整局 31% 死在第 1 幕 Boss，它只分到 8%。原因是桶权重 ∝ `0.05 + 2×死亡率 + 掉血比` 再乘幕权重 1.4，死亡率越接近 100% 权重越大，“几乎不可能赢”的战斗反而抽得最多，且这些快照来自打进第 3 幕的少数牌组。
+- 可能的改法（未做，待用户定）：桶权重改按“可学性”（如 `死亡率×(1−死亡率)`，胜率 50% 附近最大），或再乘上该桶在整局里的实际死亡占比；或给第 3 幕 Boss 桶加占比上限（如 15%）。
+
+**速度**：每次更新从 4.0 分钟升到 4.8 分钟，决策/秒 650 → 500。不是显存（峰值 4.46 GiB）；是局变长、牌组变大（每行实际 token 128 → 139，最长 295 → 405），`collect_simulator` 46 → 63 秒、`learn_prepare` 40 → 59 秒，加上练习战偏向长的 Boss 战。属预期。
+
+**异常**：全程 `stall` 2 局（`u287`、`u525`）、`no_actions` 1 局（`u744`，整局模式）。`no_actions` 表示非终局却没有合法动作，是模拟器或公开动作导出的问题；`_finish` 的 `info` 里有种子，但日志只汇总了 `reasons` 计数，**种子没写进 `log.jsonl`，无法重放**。另外 `no_actions` 当前不按死亡计分（只有 `stall` / `cap` / `error` 记 −0.1）。
+
+**结论**：训练稳定、在缓慢进步，但离目标（1,000 种子 72%）很远；整局通关率约 0.007%。下一步最值的是：① 跑一次 `evaluate.py` 摸实力；② 调整练习战权重，把算力从第 3 幕 Boss 挪回第 1 幕 Boss 与第 2 幕；③ 日志记下 `no_actions` / `stall` 的种子。
+
+**随后的改动（同日，用户定方向：重点放在第 2 幕精英与 Boss；只改 `rollout.py`、`ppo.py`）**：
+- `PracticePool` 选桶改为固定配比 `BUCKET_WEIGHT`（合计 100）：第 1 幕 普通/精英/Boss 3/6/12，第 2 幕 6/25/25，第 3 幕 普通/精英/Boss/终局第 2 个 Boss 3/8/6/6；桶内仍按单场难度抽。旧的 `SLOT_BASE × ACT_WEIGHT × 平均难度` 选桶去掉（`weight()` 只为单测保留）。本机抽样 20 万次，各桶占比与表一致。
+- 异常局记录：`no_actions` 时保存压缩现场，`ppo.py` 在 `log.jsonl` 写 `anomalies`（原因、模式、种子、层数、遭遇、决策数），并把现场写到 `<run>/anomalies/u<更新>_no_actions_<种子>.snap`，可 `rc.restore(zlib.decompress(...))` 重看；`stall` / `cap` 只记一行。计分不变。
+- 训练 Python 115 通过 + 1 跳过；检查点直接兼容续训。
+
+## 66. 能力（Powers）逐行核对：玩家一侧 92 个（2026-12-03，America/Los_Angeles；ruleset `v31 → v32`，快照与观察版本不变）
+
+**范围**：原生 `Models/Powers/` 共 268 个能力类。按“谁会施加它”把它们分组：玩家能拿到（铁甲、无色、事件、诅咒、状态、衍生牌，共享/铁甲/事件遗物，共享药水）92 个；只由怪物施加 55 个（v17 已核一轮，DEVLOG 21，本次未重做）；只来自其他职业 107 个（未做）；其余是基类或未被引用。本次核对的是这 92 个加上 `TemporaryStrength/Dexterity` 两个基类：逐个读原生类（触发钩子、条件、数值、层数变化、何时移除），再对照模拟器里每处 `PowerId::X` 的用法。结论记在 `docs/item-audit.json` 的 `power` 类别（93 条）。
+
+**通用层**（`PowerCmd.Apply / ModifyAmount`、`PowerModel`、`ArtifactPower`）：用脚本把每个能力的类型（增益/减益）、能否为负、是否可见、是否按实例分开，和模拟器 `battle_powers.cpp` 的三张表逐个比较，**0 差异**。人工核对了：新实例才设 `SkipNextDurationTick`（只对玩家一侧的减益）、Artifact 先于给予方修正后的抵挡、数量为 0 时不施加、非负能力降到 0 即移除。
+
+**修正（1 处）**：
+- **Hellraiser 自动打出的 Strike 漏了“抽到牌后”钩子**。原生 `Hook.AfterCardDrawn` 先跑 Early 阶段（Hellraiser 在这里自动打出 Strike），再跑普通阶段；普通阶段里 `ConfusedPower`（Snecko Eye）和 `ChainsOfBindingPower` 不检查牌在哪个牌堆，所以照样给这张已打出的牌重抽费用（消耗 `CombatEnergyCosts` 随机流）、照样能加 Bound。模拟器原来自动打出后直接 `continue`，两者都跳过，之后的随机费用序列会错位。现在自动打出后在各牌堆找到这张牌，补跑这两个钩子（`Slither` 附魔要求牌在手里，原生也跳过）。回归测试 `rules_regression` 新增一组。
+
+**已知未修（2 处，记为 open）**：原生同一钩子的多个能力按“获得先后”依次触发，模拟器是固定顺序。
+- `RollingBoulderPower` 与 Crimson Mantle / Inferno（都在 `AfterPlayerTurnStart`）：模拟器总是先自伤、后滚石。只有“先拿到滚石、且滚石伤害直接结束战斗”时有差别（原生不再自伤）。
+- `ReboundPower` 与 `NostalgiaPower`（都改出牌后去向）：模拟器总是 Nostalgia 先。先拿到 Rebound 时，原生会在 Nostalgia 也能接管的牌上花掉一层 Rebound。
+- 两者都是少见组合、影响小；要修需要记录能力获得顺序（新状态、快照升版），暂不做。
+
+**核对过、与原生等价但实现方式不同（记在台账备注）**：
+- 临时力量/敏捷（Flex Potion、Speed Potion、Setup Strike、Feeding Frenzy、Reptile Trinket）到期时，模拟器直接减属性；原生通过 `PowerCmd.Apply(-N)`，玩家有 Artifact 时会被挡住。铁甲拿不到玩家 Artifact，所以无差别；以后做其他职业要补。
+- Gigantification：模拟器每打出一张攻击牌减一层，原生按第一个 `AttackCommand` 减。铁甲/无色/事件/衍生攻击牌都只发一个攻击指令，结果相同。
+- No Block：模拟器在玩家回合末减层，原生在敌人回合末减；对玩家出牌的回合等价。
+
+**范围外**：6 个只来自多人模式卡牌（Beacon of Hope、Coordinate、Intercept、Knockdown、Tag Team、Tank），4 个只来自其他职业卡牌（Fan of Knives、Parry、Seeking Edge、Piercing Wail）。
+
+**没做到的**：怪物一侧 55 个能力只有 v17 那一轮；其他职业 107 个没核；共用底层（伤害/格挡计算、回合流程）这次只在用到时顺带看，没有整体逐行核对。这是读源码核对，不是在真实 DLL 上执行对拍。
+
+**验证**：C++ 65/65（含新回归）、训练 Python 115 通过 + 1 跳过、parity 109 通过。改规则，ruleset 升为 `native-41cef1ea-port-v32`（`sim/PORT_SOURCE.json`、`ENGINE_RULESET_ID`）；快照 v20、`FEATURE_VERSION=13` 不变，训练检查点直接兼容。
+
+## 67. 能力逐行核对（续）：只由怪物施加的 55 个（2026-12-03，America/Los_Angeles；ruleset `v32 → v33`，快照与观察版本不变）
+
+**范围与方法**：同 DEVLOG 66。这 55 个在 v17（DEVLOG 21）只核到“在哪个时机触发”，这次逐个读原生类，对照模拟器每处用法。顺带确认了原生 `CreatureCmd.Damage` 的顺序：命中后先 `AfterBlockBroken`、`AfterDamageGiven`，**只对没被打死的目标**跑 `AfterDamageReceived`，整批伤害结算完才处理死亡——模拟器一致。
+
+**修正（3 处，各有回归测试，且确认旧代码下测试失败）**：
+1. **Hardened Shell（Skulking Colony，精英）**：原生 `BeforeSideTurnStart` 不分哪一方，敌人回合开始时也把“本回合最多掉 20 血”的额度清零；模拟器只在玩家回合开始清。玩家回合已经打满 20 后，敌人回合里的反伤（Flame Barrier、Bronze Scales 的 Thorns、Demise）在模拟器里一点血都打不掉，原生能再打 20。
+2. **Galvanic（Globe Head）**：打出带 Galvanized 的能力牌后受到的伤害是 `Unpowered | Move`，**没有** Unblockable，格挡可以挡；模拟器原来当成无视格挡。另外它没有来源卡牌，Rupture 应立即加力量（不再延后到出牌结束）。
+3. **随机目标的攻击牌与 Kaiser Crab 的朝向**：Sword Boomerang、Rip and Tear、Volley 等 `RandomEnemy` 牌在原生没有 `CardPlay.Target`，目标在牌效果里自己随机。模拟器原来：
+   - 手动打出时动作里的默认目标是 0 号怪，`Surrounded`（Kaiser Crab 战）据此让玩家转身——原生不转。哪只钳子能打出 1.5 倍伤害因此会错。
+   - 被自动打出（Havoc、Mayhem、Beat Down 等）时先多抽一次 `CombatTargets` 随机目标，之后每一击的随机落点都错位。原生 `CardCmd.AutoPlay` 只给 `AnyEnemy` 牌抽目标。
+   这些牌的效果本来就自己抽目标、不用传入的目标，所以只改了“转身”和“预抽目标”两处。
+
+**核对一致的**（台账 `ok`，40 个）：Asleep、Back Attack 左右、Battleworn Dummy、Burrowed、Chains of Binding、Constrict、Crab Rage、Curl Up、Enrage、Escape Artist、Flutter、Hard to Kill、High Voltage、Imbalanced、Infested、Nemesis、Painful Stabs、Paper Cuts、Personal Hive、Plow、Rampart、Ravenous、Reattach、Ringing、Shriek、Skittish、Slippery、Slow、Slumber、Smoggy、Soar、Suck、Swipe、Tangled、Tainted、Tender、Territorial、Thievery、Vital Spark。Guarded 是多人模式，范围外。
+
+**这次只读了原生、没有逐行对照模拟器的**（12 个，仍只有 v17 那一轮）：Adaptable、Illusion、Minion、Steam Eruption、Stock、Surprise、Heist、Hatch、Possess Speed、Possess Strength、Dampen、Withering Presence。多是复活、召唤、偷金币这类和特定怪物绑定的机制，v10/v17 有专门测试。
+
+**顺带发现（未处理）**：B 预览审计（`audit_action_preview.py 9100 9160 SWORD_BOOMERANG,RIP_AND_TEAR,VOLLEY,HAVOC,MAYHEM,INFLAME`）约 2,700 次“出牌后结束回合掉血”比较里有 6 次不一致，都在同一局（Mayhem、Neow's Torment、Happy Flower、力量 3），预测 0 实际 1。用改动前的代码跑同一命令也有（7 次），**不是这次引入的**，原因见下。
+
+**2026-12-03 补查（结论：不是模拟器或预览的错，是审计量的范围）**：定位第一处（种子 9100–9160 中一局，Ceremonial Beast 被眩晕、玩家 17 血、Mayhem 1 层、力量 3）。出一张 Defend 后预览说结束回合掉 0 血；审计实际走“结束回合 → 下一次决策”，中间经过下回合开始。下回合开始先抽 5 张：抽牌堆只剩 4 张（Volley、Cruelty、Sword Boomerang、Bash），弃牌堆洗回后抽到 Defend；随后原生 `AfterAutoPrePlayPhaseEntered` 里 Mayhem 自动打出新抽牌堆顶的 Breakthrough（失去 1 血，对敌 (9+3)×1.5=18，Beast 117→99），所以掉 1 血。顺序与原生 `CombatManager.RunAutoPrePlayPhase`（先抽牌，再 AutoPrePlay）一致。
+- 预览 A4 的口径本来就只算“结束回合到下回合开始前”，不含下回合开始的效果（0.3.2 已写 Inferno、中毒、Crimson Mantle）；Mayhem 打出的是洗牌后的抽牌堆顶，属隐藏信息，NoSL 下策略本就不该知道。
+- 审计辅助 `tests/test_public_tactics.py` 的 `TURN_START_HP_POWERS` 只排除了中毒、再生、Inferno，没排除 Mayhem，所以把下回合开始的自伤算进了“实际值”。可选修法：把 `POWER.MAYHEM_POWER`（及其他回合开始自动出牌来源）加进排除表；未改。
+
+**验证**：C++ 65/65（`rules_regression` 新增 3 组）、训练 Python 115 通过 + 1 跳过、parity 109 通过。ruleset 升为 `native-41cef1ea-port-v33`（v32 可能已同步到训练机，所以另起一个号）；快照 v20、`FEATURE_VERSION=13` 不变，训练检查点直接兼容。读源码核对加定点测试，不是原生执行对拍。
+
+## 68. 按训练死亡排名复查怪物侧能力：死亡后的能力清除、Possess（2026-12-03，America/Los_Angeles；ruleset `v33 → v34`，快照与观察版本不变）
+
+**起因**：用户认为模拟器还有问题，要求结合日志、以能力和遗物为重点继续排查。`runs/5090-medium1/log.jsonl` 没有逐局的遗物/能力记录，只有每次更新死亡最多的遭遇（每次前 8 个，最后 300 次更新合计）：Waterfall Giant 4,225、Kaiser Crab 3,883、Decimillipede 3,443、Vantom 3,197、The Kin 2,962、Knowledge Demon 2,833、Lagavulin Matriarch 2,090、The Insatiable 1,875、Entomancer 1,498、Infested Prisms 753。按这个顺序，从高死亡战斗用到的能力和“死了还留在场上”的通用机制查起。
+
+**修正（3 处，均先用探针程序在旧代码上复现，再改、加回归测试）**：
+1. **Waterfall Giant（死亡第 1）**：原生 `CreatureCmd.Kill` 在 `AfterDeath`（SteamEruption 触发 `TriggerAboutToBlowState`）之后执行 `Creature.RemoveAllPowersAfterDeath`，只保留 `ShouldPowerBeRemovedAfterOwnerDeath()==false` 的能力（Adaptable、Painful Stabs、Minion、Reattach、Steam Eruption、Die For You）。模拟器的巨人分支没有清，旧代码探针：巨人带 Weak 3、Vulnerable 2、力量 −2 死亡后全部保留，之后的自爆会被 Weak 打 75 折。现在只留 Steam Eruption。
+2. **Decimillipede（死亡第 3）**：节段在其他节段还活着时死亡，原生同样只留 Reattach；Bulk 叠的力量、Weak、Vulnerable、Poison 全部清除，重新接上后从 0 开始。模拟器原来全保留（探针：力量 4、Weak 2、Vulnerable 2、Poison 5 死后不变），重接后的节段打人偏疼，且等待期间中毒还在结算。新增 `remove_powers_after_death`（`sim/src/battle_damage.cpp`），与已有 Test Subject 分支同样清字段。
+3. **The Lost / The Forgotten 的 Possess Strength / Possess Speed**：原生在 `AfterPowerAmountChanged` 记“实际扣掉的量”，Artifact 挡掉的扣减不会触发、也不记账；模拟器在施加前记账。旧代码探针：Artifact 2 挡掉两次 Debilitating Smog 后，两只怪死亡玩家反而得 +2 力量、+2 敏捷。现在按施加前后的差值记账（`sim/src/monsters.cpp`）。
+
+**核对一致、未改**：The Kin（Minion：只剩随从即胜利、随从死亡不触发 Fatal；Kin Priest 的 AfterDeath 只有台词/音乐）、Kaiser Crab 的 Crab Rage（另一只钳子 +6 力量、+99 格挡后移除）、Stock（Axebot 原位重生、HP 与 Boot Up 力量按 RespawnCount）、Hatch（孵化去掉除 Minion 外全部能力、HP 含上限）、Gremlin Horn 对复活/自爆类死亡同样触发；原生 27 个 `Should*` 钩子的挂载者均为已逐件核对过的遗物/能力。Lagavulin Matriarch、Soul Fysh、The Insatiable、Vantom 的 AfterDeath 只有音乐/动画。
+
+**仍 open**：Illusion（Fogmog / The Obscura 普通战）死亡时原生只清“非临时 debuff”（含 Poison 等），模拟器只清 Weak / Vulnerable / Grapple；另外原生 IllusionPower 的钩子不检查所有者，场上有幻影时任何死亡生物都保留 buff（只影响死后仍在场的生物）。未做：Adaptable、Surprise、Heist、Dampen、Withering Presence 仍只有 v17 那一轮。
+
+**台账**：`power` 类别 144 条：122 ok、8 fixed、3 open、11 out-of-scope（新增 STEAM_ERUPTION / POSSESS_STRENGTH / POSSESS_SPEED fixed，REATTACH 由 ok 改 fixed，STOCK / HATCH / MINION ok，ILLUSION open）。
+
+**验证**：C++ 65/65（`rules_regression` 新增 3 组：`deci_dead_segment_*`、`giant_*`、`possess_artifact_*`）、训练 Python 115 通过 + 1 跳过、parity 109 通过。ruleset 升为 `native-41cef1ea-port-v34`（v33 未提交，但可能已被拷走，另起一号）；快照 v20、`FEATURE_VERSION=13` 不变，检查点直接兼容。读源码核对加定点测试，不是原生执行对拍。训练机同步 `sim/` 后需重新编译。
+
+## 69. 共用底层逐块对照：死亡、伤害、能力施加、回合流程、抽牌洗牌（2026-12-03，America/Los_Angeles；ruleset `v34 → v35`，快照与观察版本不变）
+
+**起因**：用户纠正方向——要核查的是模拟器规则与原生差多少，不是按训练表现挑战斗。DEVLOG 68 的问题都出在“共用底层”，而这一层从未作为整体逐行核对过。本节按原生入口逐块对照：`CreatureCmd.Kill`、`CreatureCmd.Damage` / `AttackCommand.Execute`、`PowerCmd.Apply`、`CombatManager.StartTurn` / `ExecuteEnemyTurn` / `EndEnemyTurnInternal`、`CardPileCmd.Draw` / `Shuffle` / `AutoPlayFromDrawPile`。每处差异都先用探针在旧代码上复现，再修、加回归测试。
+
+**修正（5 处）**：
+1. **AoE 的死亡处理时机（影响 Kaiser Crab）**：原生一次 `CreatureCmd.Damage` 先对所有目标结算伤害、AfterDamageGiven/Received，最后才 `Kill(killedCreatures)`；模拟器打死一个就立刻处理死亡。旧代码探针：AoE 10 点打死一只钳子，另一只先得 Crab Rage 的 99 格挡再挨打，血量 209→209、格挡 89；原生应 209→199、格挡 99、力量 +6。现在 `damage_monster(..., deferDeath)` + `resolve_deferred_deaths`，用于攻击牌 AoE 每一击、遗物/药水/充能球的全体伤害、Omnislice 溅射（不改数据结构，快照不变）。
+2. **“死后留场”与自爆也是真死亡**：原生 `wasRemovalPrevented` 只在 `Hook.ShouldDie` 拦下时为真（只有玩家的 Fairy in a Bottle / Lizard Tail）；Steam Eruption、Reattach、Adaptable 的死亡和 Gas Bomb / Waterfall Giant 自爆后的 `Kill(self)` 都照常触发 AfterDeath。模拟器把前者当“死亡被阻止”、后者绕开了死亡处理，漏掉 Melancholy 降费与死亡计数（旧代码探针：节段死亡后 Melancholy 3→3）。
+3. **Illusion 死亡**：`IllusionPower.ShouldPowerBeRemovedOnDeath` 只移除非临时 debuff；模拟器只清 Weak / Vulnerable / Grapple，中毒等留着。现在按原生 Type 表清除全部非临时 debuff，保留 buff（含任意正负 Strength）与 ITemporaryPower 类 debuff。新增 `power_type_is_debuff`。
+4. **敌人中毒每回合结算了两次**：`silent_enemy_turn_start` 在敌人回合开始结算一次（正确：Unblockable、含 Accelerant），`monster_act` 在每只怪行动时又结算一次（且可被格挡）。旧代码探针：5 层中毒一回合掉 9 血、剩 3 层；原生 5 血、剩 4 层。删掉后者。
+5. **敌人格挡清空时机**：原生 `StartTurn(敌方)` 先对所有敌人 `AfterTurnStart → ClearBlock`（Burrowed 保留），再 AfterSideTurnStart（中毒、Sandpit…），然后才逐个行动；模拟器在每只怪行动前才清它自己的格挡。唯一跨怪物加格挡的原生招式是 Guardbot 给 Fabricator +15：Guardbot 先行动时，模拟器会在 Fabricator 行动时把这 15 清掉。现在敌人回合开始统一清。
+6. （小）**Imbalanced**：`DamageResult.WasFullyBlocked` 不要求伤害 > 0（0 伤害打在有格挡的玩家身上也算），模拟器多了 `dmg > 0`。
+
+**核对一致、未改**：玩家免死顺序（Fairy in a Bottle 走 `ShouldDie`，Lizard Tail 走 `ShouldDieLate`，药水先）与回血取整；怪物连击中攻击者死亡后停手、Thorns 在本击前触发且本击照常结算；Vigor 整个攻击命令都加、打完才扣；`PowerCmd.Apply` 的 Artifact/叠加/玩家 debuff 跳过首次衰减（v32 已比对）；Plating 时机（单人等价）；抽牌满手即停、洗牌只在抽牌堆空且弃牌堆非空时、`AutoPlayFromDrawPile` 先全部取牌再逐张打出；Doormaker 在 v0.111 已不存在（模拟器分支不可达）。
+
+**测试**：`rules_regression` 新增 `crab_aoe_*`、`deci_death_fires_after_death`、`illusion_*`、`enemy_poison_once_*`；`native_monster_normal_numbers` 两处直接连调 `monster_act` 的测试改为先手动清格挡（原测试依赖“行动时清格挡”的旧行为）。C++ 65/65、训练 Python 115 通过 + 1 跳过、parity 109 通过；整局冒烟 300 局 plain + 2,000 局塞物品/后幕开局，唯一失败是已知的脚本假失败（种子 32130，Large Capsule 抽到已塞入的 Pendulum，0.3.1）；B 预览审计 7000–7060 共 9,073 次比较 0 差异，9100–9160（加 AoE 牌）的差异全部是已查清的 Mayhem 下回合自动出牌口径问题。
+
+**台账**：`power` 145 条：120 ok、12 fixed、2 open、11 out-of-scope（ILLUSION、POISON、IMBALANCED、CRAB_RAGE 记为 fixed）。
+
+ruleset 升为 `native-41cef1ea-port-v35`；快照 v20、`FEATURE_VERSION=13` 不变，检查点直接兼容。读源码对照加定点测试，不是原生执行对拍。训练机同步 `sim/` 后需重新编译。
+
+## 70. 共用底层第二轮：出牌流程、获得格挡、回合结束、附魔、最后 5 个怪物能力（2026-12-04，America/Los_Angeles；ruleset `v35 → v36`，快照与观察版本不变；只改 `sim/`）
+
+**范围**：按原生入口逐块对照 `CardModel.OnPlayWrapper` / `PlayCardAction`、`CreatureCmd.GainBlock`、`CombatManager.DoTurnEnd` / `DoTurnEndCards` / `FlushPlayerHand`、全部 24 个附魔类（第一次进台账）、怪物能力最后 5 个（Adaptable、Surprise、Heist、Dampen、Withering Presence）。差异先用探针在旧代码上复现，再修、加回归测试。
+
+**修正（2 处，3 个现象）**：
+1. **出牌去向在打出前决定**：原生 `GetResultLocationForCardPlay` 与 `ModifyCardPlayResultLocation`（Corruption 等）在 `OnPlay` 之前算一次；模拟器在打完后才看 `card_exhausts`。旧代码探针：带 Razor Tooth 打出 Prolong（升级去掉 Exhaust），模拟器进了弃牌堆，原生应消耗。受影响的单人可得牌有 Discovery、Secret Weapon、Secret Technique、Prolong、Thinking Ahead 等。现在 `begin_play` 里把“会消耗”记进 `activePlay.forceExhaust`，`finish_active_play` 只看它（不改数据结构）。
+   - 同时 **Razor Tooth 改到每次打出（AfterCardPlayed）都升级**，按遗物栏顺序放进 `relics_card_played`；原来在所有重放结束后才升级一次，带重放的牌第二次打出用的是未升级数值。
+2. **回合结束时手牌的处理顺序**：原生 `DoTurnEnd` 先从手牌取两张名单——先消耗所有“没有回合末效果的虚无牌”，再把每张回合末牌（Burn、Regret、Decay、Doubt、Shame 等 11 种）移到打出区、结算、进弃牌堆（虚无则消耗）；最后 `FlushPlayerHand` 只保留或弃掉。模拟器原来先结算全部回合末效果，再在弃牌时一起消耗虚无牌。旧代码探针：手牌 Burn + Dazed、Feel No Pain 3：模拟器先掉 2 血再得 3 格挡；原生先得 3 格挡挡掉 Burn。Regret 仍按回合结束前的整手牌数计（原生在 BeforeSideTurnEnd 记数）。
+
+**核对一致、未改**：出牌各次重放的 Before/AfterCardPlayed 与附魔 OnPlay 顺序、打空手牌检查、费用“打出后复原”；获得格挡的 Dexterity → Frail 顺序、No Block、Juggernaut（HittableEnemies、CombatTargets）；附魔伤害先加在牌面基础值上再走全局加成（`Hook.ModifyDamage` 开头），Sown / Swift 首次打出、Glam / Vigorous 首次打出后失效、Spiral 加打出次数、Goopy 每次 +1 并写回牌组、Momentum、Slither 抽到时随机费用、Imbued 第 1 回合自动打出、Perfect Fit 洗牌置顶、Tezcatara's Ember、Inky（只有 Blade of Ink 的 Shiv）；5 个怪物能力与 v17 实现一致。
+
+**已知、未改**：`modified_block` 对基础值 ≤ 0 的格挡直接返回、不加敏捷；原生 0 基础格挡仍会加敏捷。单人可得牌里只有故障机器人的 Stack 会出现（Mimic 是多人专属），铁甲碰不到，暂不改（该判断有多处共用）。Slumbering Essence 原生无来源，记 out-of-scope。
+
+**台账**：新增 `enchantment` 类别（`sim/tools/item_audit_mark.py` 支持）：22 条，21 ok、1 out-of-scope；`power` 怪物侧 55 个全部核完。
+
+**验证**：C++ 65/65（新增 `razor_tooth_prolong_*`、`turn_end_ethereal_first_*`）、训练 Python 115 通过 + 1 跳过、parity 109 通过；整局冒烟 300 局 plain + 1,000 局塞物品/后幕开局 0 失败；B 预览审计 7000–7060 共 9,062 次比较 0 差异。读源码对照加定点测试，不是原生执行对拍。训练机同步 `sim/` 后需重新编译；检查点兼容。
+
+## 71. 战斗外规则复查：遭遇抽取、问号房、奖励、地图、商店、事件（2026-12-04，America/Los_Angeles；ruleset `v36 → v37`，快照与观察版本不变；只改 `sim/`）
+
+**范围**：v14–v18 之后首次复查战斗外。对照 `ActModel.GenerateRooms` / `AddWithoutRepeatingTags`、`GrabBag`、`UnknownMapPointOdds`、`RunManager.BuildRoomTypeBlacklist`、`CardRarityOdds`、`PotionRewardOdds`、`CardFactory.CreateForReward` / `CreateForMerchant` / `RollForUpgrade`、`MerchantInventory` 与三种条目定价、`RelicFactory.RollRarity`、各幕 `GetMapPointTypes`、`RoomSet.EnsureNextEventIsValid`、全部事件 `IsAllowed`、`RunManager.EnterMapPointInternal` / `CreateRoom` / 各房间 `AfterRoomEntered`。
+
+**脚本比对（0 差异）**：四幕 × 弱/普通/精英/Boss 共 16 个遭遇池的元素与顺序（决定随机数抽到谁）与原生 `GenerateAllEncounters` 一致；遭遇标签两两共享关系 3,240 对一致（另 10 个事件战斗不参与抽签）；四幕事件列表与 18 个通用事件的顺序一致。
+
+**修正（2 处）**：
+1. **事件楼层门槛早一层**：原生在 `CreateRoom` 里 `PullNextEvent`（跑 `IsAllowed`），此时当前地图点还没 `AppendToMapPointHistory`，`TotalFloor` 不含当前层；模拟器进点即 `++floor`。Punch Off（TotalFloor ≥ 6）与 Slippery Bridge（> 6）因此早一层可出现。改为 `floor - 1`（遭遇随机种子在进房后计算，原有 `floor` 用法不变）。`native_step3_events` 原测试按旧口径写，已改为新口径并加 Punch Off 边界。
+2. **Maw Bank 与 Planisphere 的时机**：两者都是 `AfterRoomEntered`（事件房在事件开始、首页选项生成之后；商店在进货之后；休息点、宝箱同理）。模拟器在选事件之前就 +12 金 / 回 5 血，金币或血量门槛附近会让本不该出现的事件出现（如 90 金时 Welcome to Wongo's），首页选项是否可选也会受影响。现在非战斗房在建房、开事件之后才结算；战斗房保持在开战前（战斗会拷入并写回局外金币/血量，开战时无效果读取它们，结果等价）。商店里 Maw Bank 与 Lord's Parasol 按遗物栏顺序。
+
+**核对一致、未改**：遭遇 GrabBag（等权、抽中移除、抽空补满、尽量不与上一场同标签）、弱怪场数（第一幕 3 / 其余 2）与房间数；问号房基础概率与递增、商店禁抽、Juzu Bracelet / Golden Compass / Lantern Key、新手固定顺序；卡牌奖励稀有度（含 A7 Scarcity）、保底偏移、升级概率（每次都消耗随机数）、药水掉落 40% ± 10%、精英 +12.5%、White Beast Statue；地图精英 5（A1 起 8）、商店 3、休息点与问号数量分布；商店 5 张角色牌（一张半价且多耗一次随机数）、2 张无色、3 件遗物（50/33/17 + 商店遗物）、3 瓶药水及价格浮动；Fake Merchant 假遗物 50 金；事件 `IsAllowed` 其余全部（可移除 = 可变形，对牌组内的牌等价）。
+
+**未做**：事件选项效果本轮未重查（v16、v18 逐个核对，DEVLOG 62 补提示时又过了全部 65 个原生事件源码）。Planisphere 在问号房变成战斗时仍在开战前回血（原生在开战后），只在 Red Skull 一类开战时看血量的效果边界上有差别，未改。
+
+**验证**：C++ 65/65、训练 Python 115 通过 + 1 跳过、parity 109 通过；整局冒烟 300 局 plain 0 失败、1,000 局塞物品/后幕开局 1 失败，为已知脚本假失败（种子 36678，Large Capsule 抽到已塞入的 Sturdy Clamp，0.3.1）。读源码对照加定点测试与脚本比对，不是原生执行对拍。训练机同步 `sim/` 后需重新编译；检查点兼容。

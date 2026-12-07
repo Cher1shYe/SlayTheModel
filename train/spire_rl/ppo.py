@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -347,6 +348,25 @@ def run_metrics(finished) -> dict:
 def error_line(f) -> str:
     return (f'{f["error"]} [seed={f["seed"]} floor={f["floor"]} encounter={encounter_name(f["encounter"])} '
             f'room={f["death_room"]} decisions={f["decisions"]}]')
+
+
+def anomaly_line(f, run: Path, update: int) -> dict:
+    """非正常结束的局（no_actions / stall / cap）记一行；no_actions 另把现场快照写到 ``<run>/anomalies/``，
+    之后可用 ``rc.restore(zlib.decompress(open(path, "rb").read()))`` 重看。"""
+    line = {"reason": f["reason"], "mode": f["mode"], "seed": f["seed"], "floor": f["floor"],
+            "encounter": encounter_name(f["encounter"]), "decisions": f["decisions"]}
+    x = f.get("anomaly")
+    if x:
+        line["screen"] = x["screen"]
+        try:
+            blob = base64.b64decode(x["snapshot_zlib_b64"], validate=True)
+            path = run / "anomalies" / f'u{update}_{f["reason"]}_{f["seed"]}.snap'
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(blob)
+            line["snapshot"] = str(path)
+        except Exception as exc:      # 写不了快照也不能打断训练
+            line["snapshot"] = f"not saved: {x['snapshot_zlib_b64'][:80]} / {exc}"[:200]
+    return line
 
 
 def _make_late_game_stress_obs(packed_sample: dict, target_ctx: int = 192,
@@ -799,6 +819,8 @@ class Trainer:
                         if any(f.get("fight_act") == act_idx for f in practice)
                     }
                     rec["practice_errors"] = [error_line(f) for f in practice if "error" in f][:3]
+                if odd := [f for f in all_finished if f["reason"] in ("no_actions", "stall", "cap")]:
+                    rec["anomalies"] = [anomaly_line(f, a.run, self.update) for f in odd[:5]]
                 log.write(json.dumps(rec) + "\n"); log.flush()
                 print(f"u{self.update} {rec['decisions_per_s']:.0f} dec/s collect {t_collect:.0f}s learn {t2 - t1:.0f}s "
                       f"games {len(finished)} floor {rec.get('floor_mean', float('nan')):.1f} "

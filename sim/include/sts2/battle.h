@@ -562,8 +562,14 @@ struct BattleContext {
     int damage_player(int amount, bool unblockable = false, bool poweredAttack = false,
                       bool deferCardRupture = true);
     // poweredAttack gates monster Thorns (ValueProp.IsPoweredAttack).
+    // deferDeath: one target of a multi-target CreatureCmd.Damage call. Native hits every
+    // target first and kills the dead ones together at the end (Kill(killedCreatures)),
+    // so a death's effects (Crab Rage block, ...) do not reach the rest of the batch.
+    // The caller must finish with resolve_deferred_deaths over the same targets.
     DamageDealt damage_monster(int idx, int amount, bool fromPlayer = true,
-                               bool poweredAttack = false, bool unblockable = false);
+                               bool poweredAttack = false, bool unblockable = false,
+                               bool deferDeath = false);
+    void resolve_deferred_deaths(const int *targets, int count);
     void gain_block(int amount, bool fromCard = false, bool powered = true);
     int gain_block_raw(int amount, bool powered = true);
     void apply_vulnerable(int idx, int amount, bool fromCard = true);
@@ -654,5 +660,7 @@ struct BattleContext {
 
 int &power_ref(Player &p, PowerId id);
 int &power_ref(Monster &m, PowerId id);
+// PowerModel.Type == Debuff for a positive amount (the classification ArtifactPower uses).
+bool power_type_is_debuff(PowerId id);
 
 }  // namespace sts2

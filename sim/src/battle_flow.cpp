@@ -50,7 +50,10 @@ bool BattleContext::start_queued_auto_play() {
     returnToHand=false;
     int target=task.target;
     const auto targetType=silent_card_target(*this,task.card);
-    if(target<0 && (targetType==TargetType::ENEMY || targetType==TargetType::RANDOM_ENEMY))
+    // CardCmd.AutoPlay picks a CombatTargets target only for AnyEnemy cards; RandomEnemy
+    // cards (Sword Boomerang, Rip and Tear, Volley, ...) have no CardPlay.Target and roll
+    // their own targets in OnPlay, so no extra roll here.
+    if(target<0 && targetType==TargetType::ENEMY)
         target=random_alive_monster();
     if(target<0)target=0;
     xCost=task.xOverride>=0?task.xOverride:

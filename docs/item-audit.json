@@ -4916,6 +4916,933 @@
     "date": "2026-11-25",
     "ruleset": "native-41cef1ea-port-v31"
    }
+  },
+  "power": {
+   "ADAPTABLE_POWER": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v36 round: line-checked (revive/spawn/gold return/downgrade-restore/6-card Wither)"
+   },
+   "AGGRESSION_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "AMBERGRIS_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "ARTIFACT_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "ASLEEP_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "AUTOMATION_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "BACK_ATTACK_LEFT_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "BACK_ATTACK_RIGHT_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "BARRICADE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "BATTLEWORN_DUMMY_TIME_LIMIT_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "BEACON_OF_HOPE_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "multiplayer-only source cards"
+   },
+   "BLOCK_NEXT_TURN_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "BLUR_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "BUFFER_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "BURROWED_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "CALAMITY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "CHAINS_OF_BINDING_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "CLARITY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "COLOSSUS_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "CONFUSED_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "CONSTRICT_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "COORDINATE_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "multiplayer-only source cards"
+   },
+   "CORRUPTION_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "COVERED_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "multiplayer-only source cards"
+   },
+   "CRAB_RAGE_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35: AoE deaths are processed after every target is hit, so Crab Rage block cannot absorb the same hit"
+   },
+   "CRIMSON_MANTLE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "CRUELTY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "CURIOUS_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "CURL_UP_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "DAMPEN_POWER": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v36 round: line-checked (revive/spawn/gold return/downgrade-restore/6-card Wither)"
+   },
+   "DARK_EMBRACE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "DARK_SHACKLES_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "DEMISE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "DEMON_FORM_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "DEXTERITY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "DISINTEGRATION_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "DRAW_CARDS_NEXT_TURN_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "DUPLICATION_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "ENERGY_NEXT_TURN_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "ENRAGE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "ENTROPY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "ESCAPE_ARTIST_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "FAN_OF_KNIVES_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "only from other characters' cards"
+   },
+   "FASTEN_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "FEEDING_FRENZY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "expiry subtracts the stat directly; native applies -Amount through PowerCmd.Apply, so a player Artifact would block it. Ironclad cannot gain player Artifact, so no observable difference for Ironclad"
+   },
+   "FEEL_NO_PAIN_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "FLAME_BARRIER_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "FLEX_POTION_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "expiry subtracts the stat directly; native applies -Amount through PowerCmd.Apply, so a player Artifact would block it. Ironclad cannot gain player Artifact, so no observable difference for Ironclad"
+   },
+   "FLUTTER_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "FRAIL_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "FREE_ATTACK_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "GALVANIC_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33",
+    "note": "damage is Unpowered|Move (blockable), no card source so Rupture is immediate; sim had it unblockable (v33)"
+   },
+   "GIGANTIFICATION_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "sim consumes one stack per Attack card played; native per first AttackCommand. Equivalent for every Ironclad/colorless/event/token attack (each issues one AttackCommand)"
+   },
+   "GUARDED_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33",
+    "note": "multiplayer-only (applier is another player)"
+   },
+   "HARDENED_SHELL_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33",
+    "note": "BeforeSideTurnStart has no side check: allowance now also resets at the enemy side's turn start (v33)"
+   },
+   "HARD_TO_KILL_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "HATCH_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v34",
+    "note": "HatchMove removes all but Minion; hatchling HP Niche.NextInt(min,max+1)"
+   },
+   "HEIST_POWER": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v36 round: line-checked (revive/spawn/gold return/downgrade-restore/6-card Wither)"
+   },
+   "HELLO_WORLD_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "HELLRAISER_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "auto-played Strike now still gets Hook.AfterCardDrawn: Confused cost re-roll (CombatEnergyCosts) and Chains of Binding, pile unchecked (v32)"
+   },
+   "HIGH_VOLTAGE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "ILLUSION_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35: death removes every non-temporary debuff (Poison, Weak, Vulnerable, ...); buffs and ITemporaryPower debuffs stay"
+   },
+   "IMBALANCED_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35: 0-damage hit into block counts as fully blocked"
+   },
+   "IMPROVEMENT_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "INFERNO_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "INFESTED_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "INTANGIBLE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "JUGGERNAUT_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "JUGGLING_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "KNOCKDOWN_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "multiplayer-only source cards"
+   },
+   "MANGLE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "MAYHEM_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "MIND_ROT_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "MINION_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v34",
+    "note": "secondary enemy: combat ends when only minions remain; no Fatal; kept after death"
+   },
+   "NEMESIS_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "NOSTALGIA_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "NO_BLOCK_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "NO_DRAW_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "ONE_TWO_PUNCH_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "PAINFUL_STABS_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "PANACHE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "PAPER_CUTS_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "PARRY_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "only from other characters' cards"
+   },
+   "PERSONAL_HIVE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "PIERCING_WAIL_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "only from other characters' cards"
+   },
+   "PLATING_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "PLOW_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "POISON_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35: enemy poison ticked twice per enemy turn (second tick blockable, when the enemy acted); now once at enemy-side turn start"
+   },
+   "POSSESS_SPEED_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v34",
+    "note": "v34: record only the change that happened (Artifact-blocked reduction is not refunded on death)"
+   },
+   "POSSESS_STRENGTH_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v34",
+    "note": "v34: record only the change that happened (Artifact-blocked reduction is not refunded on death)"
+   },
+   "PREP_TIME_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "PYRE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "RADIANCE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "RAGE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "RAMPART_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "RAVENOUS_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "REATTACH_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v34",
+    "note": "v34: a dying segment with a live sibling keeps only Reattach; Bulk Strength, Weak, Vulnerable, Poison removed"
+   },
+   "REBOUND_POWER": {
+    "status": "open",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "ModifyCardPlayResultLocation runs in acquisition order natively; sim always applies Nostalgia first. With Rebound acquired before Nostalgia and a card Nostalgia would redirect, native spends a Rebound stack on it; sim keeps that stack"
+   },
+   "REGEN_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "REPTILE_TRINKET_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "expiry subtracts the stat directly; native applies -Amount through PowerCmd.Apply, so a player Artifact would block it. Ironclad cannot gain player Artifact, so no observable difference for Ironclad"
+   },
+   "RETAIN_HAND_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "RINGING_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "RITUAL_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "ROLLING_BOULDER_POWER": {
+    "status": "open",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "AfterPlayerTurnStart listeners run in power acquisition order natively; sim always runs Crimson Mantle/Inferno self-damage before Rolling Boulder. Differs only if Rolling Boulder was acquired first and its damage ends the combat (native skips the later self-damage)"
+   },
+   "RUPTURE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "SEEKING_EDGE_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "only from other characters' cards"
+   },
+   "SELF_FORMING_CLAY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "SETUP_STRIKE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "expiry subtracts the stat directly; native applies -Amount through PowerCmd.Apply, so a player Artifact would block it. Ironclad cannot gain player Artifact, so no observable difference for Ironclad"
+   },
+   "SHACKLING_POTION_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "SHRIEK_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "SHRINK_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "SKITTISH_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "SLIPPERY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "SLOTH_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "SLOW_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "SLUMBER_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "SMOGGY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "SOAR_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "SPEED_POTION_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "expiry subtracts the stat directly; native applies -Amount through PowerCmd.Apply, so a player Artifact would block it. Ironclad cannot gain player Artifact, so no observable difference for Ironclad"
+   },
+   "STAMPEDE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "STEAM_ERUPTION_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v34",
+    "note": "v34: death keeps only SteamEruption (RemoveAllPowersAfterDeath); Weak/Strength no longer weaken the explosion"
+   },
+   "STOCK_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v34",
+    "note": "Axebot respawn in same slot, StockAmount-1, HP +10xRespawnCount, BOOT_UP strength x RespawnCount"
+   },
+   "STRANGLE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "STRATAGEM_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "STRENGTH_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "SUCK_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "SURPRISE_POWER": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v36 round: line-checked (revive/spawn/gold return/downgrade-restore/6-card Wither)"
+   },
+   "SURROUNDED_POWER": {
+    "status": "fixed",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33",
+    "note": "BeforeCardPlayed turns only toward CardPlay.Target; RandomEnemy cards have none, sim turned toward the default target 0; auto-play also stopped pre-rolling a CombatTargets target for RandomEnemy cards (v33)"
+   },
+   "SWIPE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "TAG_TEAM_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "multiplayer-only source cards"
+   },
+   "TAINTED_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "TANGLED_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "TANK_POWER": {
+    "status": "out-of-scope",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "multiplayer-only source cards"
+   },
+   "TEMPORARY_DEXTERITY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "expiry subtracts the stat directly; native applies -Amount through PowerCmd.Apply, so a player Artifact would block it. Ironclad cannot gain player Artifact, so no observable difference for Ironclad"
+   },
+   "TEMPORARY_STRENGTH_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32",
+    "note": "expiry subtracts the stat directly; native applies -Amount through PowerCmd.Apply, so a player Artifact would block it. Ironclad cannot gain player Artifact, so no observable difference for Ironclad"
+   },
+   "TENDER_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "TERRITORIAL_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "THE_BOMB_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "THE_GAMBIT_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "THIEVERY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "THORNS_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "TORIC_TOUGHNESS_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "UNMOVABLE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "VICIOUS_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "VIGOR_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "VITAL_SPARK_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v33"
+   },
+   "VULNERABLE_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "WASTE_AWAY_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "WEAK_POWER": {
+    "status": "ok",
+    "date": "2026-12-03",
+    "ruleset": "native-41cef1ea-port-v32"
+   },
+   "WITHERING_PRESENCE_POWER": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v36 round: line-checked (revive/spawn/gold return/downgrade-restore/6-card Wither)"
+   }
+  },
+  "enchantment": {
+   "ADROIT": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "CLONE": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "CORRUPTED": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "GLAM": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "GOOPY": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "IMBUED": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "INKY": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "INSTINCT": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "MOMENTUM": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "NIMBLE": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "PERFECT_FIT": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "ROYALLY_APPROVED": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "SHARP": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "SLITHER": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "SLUMBERING_ESSENCE": {
+    "status": "out-of-scope",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "no native source grants it (only registered)"
+   },
+   "SOULS_POWER": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "SOWN": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "SPIRAL": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "STEADY": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "SWIFT": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "TEZCATARAS_EMBER": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   },
+   "VIGOROUS": {
+    "status": "ok",
+    "date": "2026-12-04",
+    "ruleset": "native-41cef1ea-port-v35",
+    "note": "v35 shared-layer round: hooks/timing line-checked; damage enchant applied to base before global hooks (Hook.ModifyDamage)"
+   }
   }
  }
 }

@@ -574,9 +574,14 @@ int main() {
     {
         RunContext r;
         r.init(42, 0);
+        // TotalFloor is read in CreateRoom, before the current point joins the history:
+        // rc.floor (already counting it) 7 means TotalFloor 6.
         r.floor = 6;
-        check(!event_is_allowed(r, event("SLIPPERY_BRIDGE")), "needs floor above 6");
+        check(!event_is_allowed(r, event("PUNCH_OFF")), "punch off needs TotalFloor 6");
         r.floor = 7;
+        check(event_is_allowed(r, event("PUNCH_OFF")), "punch off at TotalFloor 6");
+        check(!event_is_allowed(r, event("SLIPPERY_BRIDGE")), "needs floor above 6");
+        r.floor = 8;
         r.add_card_to_deck(r.make_run_card(CardId::POMMEL_STRIKE, false));
         r.add_card_to_deck(r.make_run_card(CardId::SHRUG_IT_OFF, false));
         check(event_is_allowed(r, event("SLIPPERY_BRIDGE")), "allowed with removable cards");

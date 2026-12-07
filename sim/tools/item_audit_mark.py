@@ -36,7 +36,7 @@ def main(argv):
         i = rest.index("--note"); note = rest[i + 1]; rest = rest[:i] + rest[i + 2:]
     assert status in STATUSES, status
     ruleset = json.loads((ROOT / "sim/PORT_SOURCE.json").read_text()).get("engine_ruleset", "")
-    assert kind in ("relic", "card", "potion", "power"), kind
+    assert kind in ("relic", "card", "potion", "power", "enchantment"), kind
     d["items"].setdefault(kind, {})
     for key in rest:
         d["items"][kind][key] = {"status": status, "date": datetime.date.today().isoformat(),
