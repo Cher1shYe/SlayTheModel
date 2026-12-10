@@ -14,13 +14,17 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import copy
 import json
 import math
 import os
 import signal
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # 必须在 import torch 之前设置：开启 CUDA 可扩展虚拟显存段（Linux 与 WSL2 均支持），
@@ -73,12 +77,13 @@ SIZES = {
 }
 
 # --machine 只调采样并发度与单次进显卡的分块上限，中途换机器（如从 5090 拷到 L4 续跑）可直接切换：
-# - 5090：24 GB 笔记本 5090 + WSL2 8 线程；micro=128 + micro_tokens=16000 配合对齐与显存上限保护，安全不溢出。
+# - 5090：24 GB 笔记本 5090 + WSL2 8 线程。DEVLOG 77 起 micro=256 + micro_tokens=32000（原 128 / 16000 时
+#   第五轮峰值只占约 4.4 GiB / 24 GiB，显卡每块算得太小）；梯度累积在数学上不变，显存上限保护仍生效。
 # - l4：Colab 24 GB L4（通常配 12 vCPU）；自动用 min(12, CPU-2) 个采样进程，显存分块与 24 GB 5090 一致。
 # - a100：保留给 40/80 GB A100 备查。
 MACHINES = {
-    "5090": dict(workers=6, games=16, micro=128, micro_tokens=16000, infer_batch=256, infer_tokens=32000),
-    "l4":   dict(workers=min(12, max(1, _cpus() - 2)), games=16, micro=128, micro_tokens=16000,
+    "5090": dict(workers=6, games=16, micro=256, micro_tokens=32000, infer_batch=256, infer_tokens=32000),
+    "l4":   dict(workers=min(12, max(1, _cpus() - 2)), games=16, micro=256, micro_tokens=32000,
                  infer_batch=256, infer_tokens=32000),
     "a100": dict(workers=min(16, max(1, _cpus() - 2)), games=16, micro=256, micro_tokens=24000,
                  infer_batch=512, infer_tokens=48000),
@@ -107,9 +112,12 @@ def parse(argv=None):
     a.add_argument("--combat-layers", type=int, default=12)
     a.add_argument("--heads", type=int, default=12)
     # PPO 超参数
-    a.add_argument("--samples", type=int, default=65536, help="每次策略更新收集的决策样本数")
+    # DEVLOG 77：更小、更频繁的更新。原 65,536 样本 / 4,096 行一步；AlphaDefect 三天 2.6 万到 5.4 万次更新，
+    # 我们 58 小时只有 813 次。改为 16,384 样本 / 2,048 行一步：更新频率 4 倍，每个样本对应的优化器步数 2 倍。
+    # 熵衰减、EMA、价值归一化统一按样本数计（见下），改批大小不会再牵连这些计划。
+    a.add_argument("--samples", type=int, default=16384, help="每次策略更新收集的决策样本数")
     a.add_argument("--epochs", type=int, default=2, help="每批样本重复训练几遍")
-    a.add_argument("--minibatch", type=int, default=4096, help="每次优化器 step 的样本行数")
+    a.add_argument("--minibatch", type=int, default=2048, help="每次优化器 step 的样本行数")
     a.add_argument("--micro", type=int, default=256, help="单次前向/反向送入 GPU 的最大行数（梯度累积）")
     a.add_argument("--infer-batch", type=int, default=512, help="采样推理时单次送入 GPU 的最大行数")
     a.add_argument("--infer-tokens", type=int, default=0, help="采样推理时单块的行数×序列宽度上限（0=不限）")
@@ -117,11 +125,17 @@ def parse(argv=None):
                    help="关闭按序列长度分桶排序（梯度完全等价，默认开启以省显存和补齐开销）")
     a.add_argument("--micro-tokens", type=int, default=0,
                    help="训练时单块的行数×(实体+候选)宽度上限（0=只限行数）；后期大牌组或水晶球时自动缩小块行数防 OOM")
+    a.add_argument("--no-async", dest="async_collect", action="store_false",
+                   help="关闭采样与更新并行（DEVLOG 77）：回到采完一批、更新一次、再采下一批的旧做法")
+    a.add_argument("--no-overlap", dest="overlap", action="store_false",
+                   help="关闭采样重叠（DEVLOG 77）：回到所有对局一起等显卡、再一起等模拟器的旧做法")
+    a.add_argument("--collate", choices=("packed", "unpack"), default="packed",
+                   help="packed（默认，DEVLOG 77）：从稀疏格式直接拼批；unpack：旧路径（先展开成稠密再拼），结果逐位相同，留作退路")
     a.add_argument("--max-vram-frac", type=float, default=0.92,
                    help="单进程允许占用的物理显存比例上限（默认 0.92）：强迫 PyTorch 触顶时清缓存，防止 Windows/WSL2 偷偷溢出到系统内存")
     a.add_argument("--bench-micro", default="", help="--bench 测速时顺带对比的 micro 列表，如 64,128,256")
     a.add_argument("--lr", type=float, default=3e-5)
-    a.add_argument("--warmup-steps", type=int, default=100, help="前多少个优化器步做线性学习率预热（约 3 次更新）")
+    a.add_argument("--warmup-steps", type=int, default=100, help="前多少个优化器步做线性学习率预热（DEVLOG 77 起约 6 次更新）")
     a.add_argument("--clip", type=float, default=0.2)
     a.add_argument("--target-kl", type=float, default=0.03, help="minibatch 的近似 KL 超过该阈值时提前结束本次更新")
     a.add_argument("--credit", choices=("two-level", "flat"), default="two-level",
@@ -138,10 +152,15 @@ def parse(argv=None):
     # 导致进入第 2 幕微优势区间后策略熵从 0.65 反弹到 0.80；调为 0.006 -> 0.001 / 1500 轮（续训 u500 处约 0.0043）。
     a.add_argument("--ent-start", type=float, default=0.006)
     a.add_argument("--ent-end", type=float, default=0.001)
-    a.add_argument("--ent-updates", type=int, default=1500, help="熵正则系数从 ent-start 线性衰减到 ent-end 的更新次数")
+    a.add_argument("--ent-samples", type=float, default=1500 * 65536,
+                   help="熵正则系数从 ent-start 线性衰减到 ent-end 所经过的样本数（默认 9,830 万 = 旧 1500 次 × 65,536）")
+    a.add_argument("--ent-updates", type=int, default=None, help="已废弃（旧按更新次数计）；给了会换算成 × --samples 的样本数")
     a.add_argument("--grad-clip", type=float, default=1.0)
-    a.add_argument("--ema-updates", type=float, default=50.0,
-                   help="EMA 评估权重的指数平均窗口（按更新次数计，默认 50 次≈330 万决策，与机器快慢无关）")
+    a.add_argument("--ema-samples", type=float, default=50 * 65536,
+                   help="EMA 评估权重的指数平均窗口（按样本数计，默认 328 万 = 旧 50 次 × 65,536，与批大小和机器快慢无关）")
+    a.add_argument("--ema-updates", type=float, default=None, help="已废弃（旧按更新次数计）；给了会换算成 × --samples 的样本数")
+    a.add_argument("--value-norm-samples", type=float, default=-65536 / math.log(0.9),
+                   help="价值归一化滑动均值的时间常数（样本数；默认等价于旧的每 65,536 样本衰减 0.9）")
     a.add_argument("--ema-hours", type=float, default=None,
                    help="已废弃的旧参数（保留仅防旧命令报错；EMA 现统一按 --ema-updates 步数衰减）")
     a.add_argument("--save-minutes", type=float, default=30.0, help="每隔多少分钟存盘一次检查点")
@@ -154,7 +173,12 @@ def parse(argv=None):
         a.set_defaults(**SIZES[known.size])
     if known.machine:
         a.set_defaults(**MACHINES[known.machine])
-    return a.parse_args(argv)
+    args = a.parse_args(argv)
+    if args.ent_updates is not None:
+        args.ent_samples = float(args.ent_updates) * args.samples
+    if args.ema_updates is not None:
+        args.ema_samples = float(args.ema_updates) * args.samples
+    return args
 
 
 def _masked_logp(out, allowed):
@@ -247,9 +271,9 @@ class ValueNorm:
             return 1.0
         return max(self.min_std, math.sqrt(max(0.0, self.m2 / self.weight - self.mean ** 2)))
 
-    def update(self, x) -> None:
+    def update(self, x, beta=None) -> None:
         x = np.asarray(x, np.float64)
-        b = self.beta
+        b = self.beta if beta is None else beta
         self.m1 = b * self.m1 + (1 - b) * float(x.mean())
         self.m2 = b * self.m2 + (1 - b) * float((x * x).mean())
         self.weight = b * self.weight + (1 - b)
@@ -434,7 +458,13 @@ class Trainer:
         self.vnorm = ValueNorm()
         self.samples_total = 0
         self.wall = 0.0          # 跨分段累计训练总秒数
-        self.timing = defaultdict(float)    # 当前这次更新各阶段的耗时统计
+        self.timing = defaultdict(float)    # 当前这次更新各阶段的耗时统计（网络更新部分）
+        self.ctiming = defaultdict(float)   # 采样部分的耗时（并行时由采样线程单独写，DEVLOG 77）
+        # 采样与更新并行（DEVLOG 77）：采样线程用一份单独的"采样网络"和它自己的价值归一化快照，
+        # 每次更新结束后从训练网络整体拷一次；训练线程同时在 self.net 上更新，两边互不干扰。
+        self.actor = None
+        self.actor_vnorm = None
+        self.actor_stream = None
         self.resume()
 
     # ---------------------------------------------------------------- 检查点存取
@@ -454,12 +484,29 @@ class Trainer:
                              f"(was --size different from the first start? see sessions.jsonl in the run directory)")
         self.net.load_state_dict(ck["state"])
         self.ema.load_state_dict(ck["ema"])
+        self.load_extra(ck)
         self.opt.load_state_dict(ck["opt"])
         self.update, self.samples_total, self.wall = ck["update"], ck["samples_total"], ck["wall"]
         self.opt_steps = ck.get("optimizer_steps_total", self._adam_steps())
         if "value_norm" in ck:
             self.vnorm.load_state_dict(ck["value_norm"])
         print(f"resumed {latest}: update {self.update}, {self.samples_total} samples, {self.wall / 3600:.2f} h")
+
+    # ---- 给 grpo.py（DEVLOG 85）留的钩子；纯 PPO 下全部什么都不做
+    def load_extra(self, ck: dict) -> None:
+        """续训时读检查点里子类自己的字段。"""
+
+    def extra_state(self) -> dict:
+        """存盘时附加到 latest.pt 的子类字段。"""
+        return {}
+
+    def make_pool(self, seed: int):
+        """建采样进程池。"""
+        a = self.args
+        return Pool(a.workers, a.games, seed, a.ascension, a.reward or None, a.practice, a.value_hidden)
+
+    def minibatch_extra(self, epoch: int, mb_index: int, n_minibatches: int):
+        """每个 minibatch 在 PPO 损失反传之后、梯度裁剪之前调用：子类可以再反传一项损失。"""
 
     def _adam_steps(self) -> int:
         """从 AdamW 自身状态读取已走步数（用于兼容没有记录 optimizer_steps_total 的早期检查点）。"""
@@ -484,7 +531,7 @@ class Trainer:
         full = dict(meta, state=self.net.state_dict(), ema=self.ema.state_dict(), opt=self.opt.state_dict(),
                     update=self.update, optimizer_steps_total=self.opt_steps, value_norm=self.vnorm.state_dict(),
                     samples_total=self.samples_total, wall=self.wall,
-                    args=vars(self.args) | {"run": str(self.args.run)})
+                    args=vars(self.args) | {"run": str(self.args.run)}, **self.extra_state())
         for path, payload in ((latest, full), (ema, dict(meta, state=self.ema.state_dict(), value_norm=self.vnorm.state_dict(),
                                                           extra={"update": self.update}))):
             tmp = path.with_suffix(".tmp")
@@ -496,7 +543,9 @@ class Trainer:
     def policy(self, packed, allowed, hidden=None):
         """对一批待决策局面跑网络推理，返回与输入顺序一一对应的 (采样动作, log概率, 真实单位价值估计)。
         内部同样按序列长度分桶并受 infer_tokens 上限保护，防止大牌组或水晶球撑爆推理显存。"""
-        self.net.eval()
+        model = self.actor if self.actor is not None else self.net
+        if self.actor is None:
+            self.net.eval()
         n = len(packed)
         acts_out = np.empty(n, np.int64)
         logps_out = np.empty(n, np.float32)
@@ -506,8 +555,7 @@ class Trainer:
         lengths = entity_lengths(packed) if n > 1 else None
         for idx in microbatches(np.arange(n), self.args.infer_batch, lengths, self.args.infer_tokens):
             t0 = time.perf_counter()
-            obs = [unpack(packed[j]) for j in idx]
-            b = N.collate(obs, pad_to=pad_to, pin_memory=use_pin)
+            b = self._collate([packed[j] for j in idx], pad_to, use_pin)
             if hidden is not None:
                 h = torch.from_numpy(np.stack([hidden[j] for j in idx])).long()
                 b.hidden = h.pin_memory() if use_pin else h
@@ -518,20 +566,56 @@ class Trainer:
             allow_dev = allow_cpu.to(self.dev, non_blocking=use_pin)
             t1 = time.perf_counter()
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
-                out = self.net(b, need_aux=False)
+                out = model(b, need_aux=False)
             lp = _masked_logp({"logp": out["logp"].float()}, allow_dev)
             a = torch.distributions.Categorical(logits=lp).sample()
             acts_out[idx] = a.cpu().numpy()
             logps_out[idx] = lp.gather(1, a[:, None])[:, 0].cpu().numpy()
-            vals_out[idx] = self._value_out(out["value"].float()).cpu().numpy()
+            vals_out[idx] = self._value_out(out["value"].float(), self.actor_vnorm).cpu().numpy()
             t2 = time.perf_counter()        # .cpu() 等待本块 GPU 完成
-            self.timing["collect_prepare"] += t1 - t0
-            self.timing["collect_network"] += t2 - t1
+            self.ctiming["collect_prepare"] += t1 - t0
+            self.ctiming["collect_network"] += t2 - t1
         return acts_out, logps_out, vals_out
 
-    def _value_out(self, v):
-        """把网络输出的归一化价值转换回真实奖励尺度。"""
-        return self.vnorm.denormalize(v) if self.args.value_norm else v
+    def _collate(self, packed, pad_to, pin):
+        """拼批（DEVLOG 77）：默认直接从稀疏格式拼，--collate unpack 回到旧的先展开再拼。"""
+        if self.args.collate == "unpack":
+            return N.collate([unpack(x) for x in packed], pad_to=pad_to, pin_memory=pin)
+        return N.collate_packed(packed, pad_to=pad_to, pin_memory=pin)
+
+    def _value_out(self, v, vnorm=None):
+        """把网络输出的归一化价值转换回真实奖励尺度（并行采样时用采样网络对应的统计快照）。"""
+        vn = self.vnorm if vnorm is None else vnorm
+        return vn.denormalize(v) if self.args.value_norm else v
+
+    # ---------------------------------------------------------------- 采样与更新并行（DEVLOG 77）
+    def _setup_actor(self):
+        """建一份只做推理的采样网络（约 0.3 GB 显存），GPU 上给它单独一条 CUDA 流，
+        这样它的 .cpu() 只等自己的推理，不会排在训练的计算后面。"""
+        self.actor = copy.deepcopy(self.net).eval()
+        for prm in self.actor.parameters():
+            prm.requires_grad_(False)
+        self.actor_vnorm = ValueNorm()
+        if self.dev.type == "cuda":
+            self.actor_stream = torch.cuda.Stream(self.dev)
+        self._sync_actor()
+
+    @torch.no_grad()
+    def _sync_actor(self):
+        """把训练网络的当前权重和价值归一化统计拷给采样网络。只在采样线程空闲时调用。"""
+        for x, y in zip(self.actor.parameters(), self.net.parameters()):
+            x.copy_(y)
+        for x, y in zip(self.actor.buffers(), self.net.buffers()):
+            x.copy_(y)
+        self.actor_vnorm.load_state_dict(self.vnorm.state_dict())
+        if self.dev.type == "cuda":
+            torch.cuda.synchronize(self.dev)
+
+    def _collect_bg(self, pool, steps):
+        """采样线程的入口：在采样网络自己的 CUDA 流上跑一整批采样。"""
+        ctx = torch.cuda.stream(self.actor_stream) if self.actor_stream is not None else contextlib.nullcontext()
+        with ctx:
+            return self.collect(pool, steps)
 
     @torch.no_grad()
     def _update_value_norm(self, targets) -> np.ndarray:
@@ -540,7 +624,8 @@ class Trainer:
         注：第 1 次更新前（weight == 0）网络还是随机初始状态，不做反向缩放以免放大随机初始噪声。"""
         had_stats = self.vnorm.weight > 0.0
         old_mean, old_std = self.vnorm.mean, self.vnorm.std
-        self.vnorm.update(targets)
+        # 每批的衰减按样本数换算（DEVLOG 77）：小批多次与原来大批少次的平均速度一致。
+        self.vnorm.update(targets, beta=math.exp(-len(targets) / max(1.0, self.args.value_norm_samples)))
         if had_stats:
             new_mean, new_std = self.vnorm.mean, self.vnorm.std
             scale = old_std / new_std
@@ -556,41 +641,97 @@ class Trainer:
         return self.vnorm.normalize(targets).astype(np.float32)
 
     # ---------------------------------------------------------------- 同步采样
+    def _record_before(self, buf, prev, act, logp, val, use_hidden):
+        """一步决策中"出动作之前"就能确定的部分：观察、合法动作、动作、log 概率、价值、战斗/层数/场次。"""
+        packed = [s.obs for s in prev]
+        buf["obs"].append(packed); buf["allowed"].append([s.allowed for s in prev])
+        if use_hidden:
+            buf["hidden"].append([s.hidden for s in prev])
+        buf["act"].append(act); buf["logp"].append(logp); buf["val"].append(val)
+        buf["combat"].append(np.array([bool(x["in_combat"]) for x in packed]))
+        buf["floor"].append(np.array([s.floor for s in prev], np.int64))
+        buf["fight"].append(np.array([s.fight for s in prev], np.int64))
+
+    def _record_after(self, buf, steps, finished, use_hidden, two_level):
+        """模拟器执行完这一步后：奖励（含练习战胜利的价值自举）、是否结束、结束局的信息。"""
+        rew_t = np.array([s.reward for s in steps], np.float32)
+        boots = [(i, s.boot) for i, s in enumerate(steps) if s.boot is not None]
+        if boots:       # 练习战胜利：用战后奖励界面的价值估计做收尾结算（同层不额外打折）
+            obs_b = [x for _, x in boots]
+            _, _, v_b = self.policy(obs_b, [np.ones(len(x["cand_type"]), bool) for x in obs_b],
+                                    [np.zeros(HIDDEN_CARDS, np.int32) for _ in obs_b] if use_hidden else None)
+            rew_t[[i for i, _ in boots]] += (1.0 if two_level else self.args.gamma) * v_b
+        buf["rew"].append(rew_t)
+        buf["done"].append(np.array([s.done for s in steps], bool))
+        finished += [s.info for s in steps if s.info]
+
+    def _policy_on(self, steps, use_hidden):
+        return self.policy([s.obs for s in steps], [s.allowed for s in steps],
+                           [s.hidden for s in steps] if use_hidden else None)
+
+    def _rollout_lockstep(self, pool, steps, per_game, use_hidden, two_level):
+        """旧做法（--no-overlap）：所有对局一起等显卡，再一起等模拟器。"""
+        buf = {k: [] for k in ("obs", "allowed", "hidden", "act", "logp", "val", "rew", "done", "combat", "floor", "fight")}
+        finished = []
+        for _ in range(per_game):
+            act, logp, val = self._policy_on(steps, use_hidden)
+            self._record_before(buf, steps, act, logp, val, use_hidden)
+            t_env = time.perf_counter()
+            steps = pool.act(act.tolist())
+            self.ctiming["collect_simulator"] += time.perf_counter() - t_env
+            self._record_after(buf, steps, finished, use_hidden, two_level)
+        _, _, last_val = self._policy_on(steps, use_hidden)
+        return buf, finished, steps, last_val
+
+    def _rollout_overlap(self, pool, groups, steps, per_game, use_hidden, two_level):
+        """DEVLOG 77：两组模拟进程轮流——显卡给一组出动作时，另一组在模拟器里执行上一步。
+        每组仍是同一版网络、同策略采样，学习过程与锁步完全相同，只是不再互相干等。
+        各组单独记录，最后按原来的对局顺序（先第 0 组的进程，再第 1 组）拼回 [时间, 对局]。"""
+        keys = ("obs", "allowed", "hidden", "act", "logp", "val", "rew", "done", "combat", "floor", "fight")
+        g = pool.games
+        cur = [[s for w in ws for s in steps[w * g:(w + 1) * g]] for ws in groups]
+        bufs = [{k: [] for k in keys} for _ in groups]
+        finished = []
+        in_flight = [False] * len(groups)
+        for _ in range(per_game):
+            for k, ws in enumerate(groups):
+                if in_flight[k]:
+                    t_env = time.perf_counter()
+                    cur[k] = pool.recv(ws)              # 通常早已算完，几乎不等
+                    self.ctiming["collect_simulator"] += time.perf_counter() - t_env
+                    self._record_after(bufs[k], cur[k], finished, use_hidden, two_level)
+                act, logp, val = self._policy_on(cur[k], use_hidden)
+                self._record_before(bufs[k], cur[k], act, logp, val, use_hidden)
+                pool.send(ws, act.tolist())             # 不等结果，转去给另一组算
+                in_flight[k] = True
+        for k, ws in enumerate(groups):
+            t_env = time.perf_counter()
+            cur[k] = pool.recv(ws)
+            self.ctiming["collect_simulator"] += time.perf_counter() - t_env
+            self._record_after(bufs[k], cur[k], finished, use_hidden, two_level)
+        last_vals = [self._policy_on(cur[k], use_hidden)[2] for k in range(len(groups))]
+        buf = {k: [] for k in keys}
+        for t in range(per_game):
+            for key in ("obs", "allowed", "hidden"):
+                if bufs[0][key]:
+                    buf[key].append([x for b in bufs for x in b[key][t]])
+            for key in ("act", "logp", "val", "rew", "done", "combat", "floor", "fight"):
+                buf[key].append(np.concatenate([b[key][t] for b in bufs]))
+        return buf, finished, [s for c in cur for s in c], np.concatenate(last_vals)
+
     def collect(self, pool, steps):
         """多环境锁步推进直到采满 --samples 个决策，并计算优势与价值目标。"""
         n = len(steps)
         per_game = math.ceil(self.args.samples / n)
-        buf = {k: [] for k in ("obs", "allowed", "hidden", "act", "logp", "val", "rew", "done", "combat", "floor", "fight")}
         two_level = self.args.credit == "two-level"
         use_hidden = self.args.value_hidden
+        self.ctiming.clear()
         finished, t0 = [], time.time()
-        for _ in range(per_game):
-            packed = [s.obs for s in steps]; allowed = [s.allowed for s in steps]
-            hidden = [s.hidden for s in steps] if use_hidden else None
-            prev = steps
-            act, logp, val = self.policy(packed, allowed, hidden)
-            t_env = time.perf_counter()
-            steps = pool.act(act.tolist())
-            self.timing["collect_simulator"] += time.perf_counter() - t_env
-            buf["obs"].append(packed); buf["allowed"].append(allowed)
-            if use_hidden:
-                buf["hidden"].append(hidden)
-            buf["act"].append(act); buf["logp"].append(logp); buf["val"].append(val)
-            buf["combat"].append(np.array([bool(x["in_combat"]) for x in packed]))
-            buf["floor"].append(np.array([s.floor for s in prev], np.int64))
-            buf["fight"].append(np.array([s.fight for s in prev], np.int64))
-            rew_t = np.array([s.reward for s in steps], np.float32)
-            boots = [(i, s.boot) for i, s in enumerate(steps) if s.boot is not None]
-            if boots:       # 练习战胜利：用战后奖励界面的价值估计做收尾结算（同层不额外打折）
-                obs_b = [x for _, x in boots]
-                _, _, v_b = self.policy(obs_b, [np.ones(len(x["cand_type"]), bool) for x in obs_b],
-                                        [np.zeros(HIDDEN_CARDS, np.int32) for _ in obs_b] if use_hidden else None)
-                rew_t[[i for i, _ in boots]] += (1.0 if two_level else self.args.gamma) * v_b
-            buf["rew"].append(rew_t)
-            buf["done"].append(np.array([s.done for s in steps], bool))
-            finished += [s.info for s in steps if s.info]
-        _, _, last_val = self.policy([s.obs for s in steps], [s.allowed for s in steps],
-                                     [s.hidden for s in steps] if use_hidden else None)
+        groups = pool.halves() if getattr(self.args, "overlap", True) and hasattr(pool, "halves") else None
+        if groups and len(groups) > 1:
+            buf, finished, steps, last_val = self._rollout_overlap(pool, groups, steps, per_game, use_hidden, two_level)
+        else:
+            buf, finished, steps, last_val = self._rollout_lockstep(pool, steps, per_game, use_hidden, two_level)
         T = per_game
         rew, done, val = np.stack(buf["rew"]), np.stack(buf["done"]), np.stack(buf["val"])
         combat = np.stack(buf["combat"])
@@ -636,7 +777,7 @@ class Trainer:
     # ---------------------------------------------------------------- PPO 网络更新
     def learn(self, batch):
         a = self.args
-        frac = min(1.0, self.update / max(1, a.ent_updates))
+        frac = min(1.0, self.samples_total / max(1.0, a.ent_samples))    # 按样本数，与批大小无关
         ent_coef = a.ent_start + (a.ent_end - a.ent_start) * frac
         n = len(batch["act"])
         adv = batch["adv"]
@@ -651,7 +792,7 @@ class Trainer:
         stats = {"policy_loss": [], "value_loss": [], "entropy": [], "kl": [], "clipfrac": []}
         self.net.train()
         stop = False
-        optimizer_steps, kl_max, kl_stop_at = 0, float("-inf"), None
+        optimizer_steps, kl_max, kl_stop_at, kl_lag = 0, float("-inf"), None, None
         lengths = entity_lengths(batch["obs"]) if a.sort_micro else None
         real_tokens = padded_tokens = max_tokens = rows_done = 0
         pad_to = PAD_ALIGN if self.dev.type == "cuda" else 1
@@ -660,7 +801,8 @@ class Trainer:
             torch.cuda.reset_peak_memory_stats(self.dev)
         for epoch in range(a.epochs):
             order = np.random.permutation(n)
-            for mb_index, mb in enumerate(minibatches(order, a.minibatch)):
+            mbs = minibatches(order, a.minibatch)
+            for mb_index, mb in enumerate(mbs):
                 self.opt.zero_grad(set_to_none=True)
                 # 在 GPU 上按每块真实样本占比加权累加统计量：
                 # 1) 避免每个 microbatch 调 5 次 .item() 把 CPU/GPU 流水线卡死；
@@ -668,7 +810,7 @@ class Trainer:
                 mb_metrics = torch.zeros(5, dtype=torch.float64, device=self.dev)
                 for idx in microbatches(mb, a.micro, lengths, a.micro_tokens if a.sort_micro else 0):
                     t0 = time.perf_counter()
-                    b = N.collate([unpack(batch["obs"][i]) for i in idx], pad_to=pad_to, pin_memory=use_pin)
+                    b = self._collate([batch["obs"][i] for i in idx], pad_to, use_pin)
                     rows = b.mask.shape[0]; rows_done += rows
                     real_tokens += int(b.mask.sum()) + int(b.c_mask.sum())
                     padded_tokens += rows * (b.mask.shape[1] + b.c_mask.shape[1])
@@ -715,6 +857,7 @@ class Trainer:
                     t2 = time.perf_counter()
                     self.timing["learn_prepare"] += t1 - t0
                     self.timing["learn_network"] += t2 - t1
+                self.minibatch_extra(epoch, mb_index, len(mbs))
                 t3 = time.perf_counter()
                 torch.nn.utils.clip_grad_norm_(self.net.parameters(), a.grad_clip)
                 lr = self.lr_at(self.opt_steps)
@@ -729,7 +872,11 @@ class Trainer:
                 stats["policy_loss"].append(pl_v); stats["value_loss"].append(vl_v)
                 stats["entropy"].append(ent_v); stats["kl"].append(mb_kl); stats["clipfrac"].append(clip_v)
                 kl_max = max(kl_max, mb_kl)
-                if mb_kl > a.target_kl:
+                if kl_lag is None:
+                    # 并行采样时这批数据来自上一版网络，第一个 minibatch（还没走任何一步）量到的 KL
+                    # 就是这一版滞后造成的差距；早停只管"本次更新自己走了多远"，所以从这里起算。
+                    kl_lag = mb_kl if self.actor is not None else 0.0
+                if mb_kl > kl_lag + a.target_kl:
                     stop = True
                     kl_stop_at = {"epoch": epoch + 1, "minibatch": mb_index + 1, "rows": len(mb), "kl": mb_kl}
                     break
@@ -739,7 +886,7 @@ class Trainer:
         out.update(lr=lr, ent_coef=ent_coef, kl_stop=stop, epochs_done=epoch + 1, optimizer_steps=optimizer_steps,
                    value_norm={"mean": self.vnorm.mean, "std": self.vnorm.std, "on": bool(a.value_norm)},
                    optimizer_steps_total=self.opt_steps,
-                   kl_max=kl_max, kl_stop_at=kl_stop_at,
+                   kl_max=kl_max, kl_stop_at=kl_stop_at, kl_lag=kl_lag,
                    learn_tokens={"padded_over_real": padded_tokens / max(1, real_tokens),
                                  "real_per_row": real_tokens / max(1, rows_done), "max_per_row": max_tokens})
         if self.dev.type == "cuda":
@@ -750,13 +897,14 @@ class Trainer:
         return out
 
     @torch.no_grad()
-    def ema_step(self, dt=None):
-        """按更新次数（而非墙钟秒数）平滑更新 CPU 上的 EMA 权重：
+    def ema_step(self, dt=None, batch_samples=None):
+        """按样本数（而非墙钟秒数或更新次数）平滑更新 CPU 上的 EMA 权重：
         - 第 1 次更新时 decay=0，直接用第 1 次更新后的权重覆盖初始随机噪声；
-        - 早期按 (update - 1) / update 平滑过渡，稳定后按 exp(-1 / ema_updates) 指数滑动平均；
-        - 完全不受显卡卡顿、笔记本休眠或换机器（5090 <-> A100）影响。"""
+        - 早期按 (update - 1) / update 平滑过渡，稳定后每次按 exp(-本批样本数 / ema_samples) 衰减；
+        - 不受批大小、显卡卡顿、笔记本休眠或换机器影响（DEVLOG 77 起）。"""
         u = max(1, self.update)
-        target_decay = math.exp(-1.0 / max(1.0, self.args.ema_updates))
+        n = float(batch_samples or self.args.samples)
+        target_decay = math.exp(-n / max(1.0, self.args.ema_samples))
         decay = 0.0 if u <= 1 else min(target_decay, (u - 1) / u)
         for e, p_ in zip(self.ema.parameters(), self.net.parameters()):
             e.mul_(decay).add_(p_.detach().to(device=e.device, dtype=e.dtype), alpha=1.0 - decay)
@@ -769,8 +917,7 @@ class Trainer:
         stop = {"flag": False}
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: stop.__setitem__("flag", True))
-        pool = Pool(a.workers, a.games, a.seed + 7919 * self.update, a.ascension, a.reward or None,
-                    a.practice, a.value_hidden)
+        pool = self.make_pool(a.seed + 7919 * self.update)
         print(f"net {N.count_params(self.net) / 1e6:.1f}M params on {self.dev}; {a.workers} workers x {a.games} games")
         from .sim import sim
         with open(a.run / "sessions.jsonl", "a") as f:
@@ -779,12 +926,37 @@ class Trainer:
                                 "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()}}) + "\n")
         session0, last_save = time.time(), time.time()
         log = open(a.run / "log.jsonl", "a")
+        # 采样与更新并行（DEVLOG 77）：后台线程采第 k+1 批的同时，主线程用第 k 批更新网络。
+        # 第 k+1 批用的是第 k 次更新之前的网络（滞后一个版本，标准的异步 PPO：比率仍用采样时记下的
+        # log 概率，KL 早停从滞后的起点算，见 learn）。--no-async 回到串行。
+        executor, fut = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="collect") if a.async_collect else None), None
+
+        def last_batch() -> bool:
+            """这一批是不是本次运行的最后一批（是的话就不再提前开始采下一批）。"""
+            return (stop["flag"] or bool(a.hours and time.time() - session0 > a.hours * 3600)
+                    or bool(a.max_updates and self.update + 1 >= a.max_updates))
         try:
             steps = pool.reset()
+            if executor:
+                self._setup_actor()
+                fut = executor.submit(self._collect_bg, pool, steps)
             while not stop["flag"]:
                 t0 = time.time()
                 self.timing.clear()
-                batch, all_finished, steps, t_collect = self.collect(pool, steps)
+                if executor:
+                    if fut is None:
+                        break
+                    batch, all_finished, steps, t_collect = fut.result()
+                    fut = None
+                    ctiming = dict(self.ctiming)
+                    collect_wait = time.time() - t0          # 主线程真正停下来等采样的时间
+                    self._sync_actor()                       # 下一批用刚才更新完的网络
+                    if not last_batch():
+                        fut = executor.submit(self._collect_bg, pool, steps)
+                else:
+                    batch, all_finished, steps, t_collect = self.collect(pool, steps)
+                    ctiming = dict(self.ctiming)
+                    collect_wait = t_collect
                 finished = [f for f in all_finished if f["mode"] == "full"]
                 practice = [f for f in all_finished if f["mode"] == "practice"]
                 t1 = time.time()
@@ -793,11 +965,14 @@ class Trainer:
                 self.update += 1
                 self.samples_total += len(batch["act"])
                 self.wall += t2 - t0
-                self.ema_step()
+                self.ema_step(batch_samples=len(batch["act"]))
                 rec = {"update": self.update, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "wall_h": self.wall / 3600,
                        "samples": self.samples_total, "decisions_per_s": len(batch["act"]) / t_collect,
-                       "collect_s": t_collect, "learn_s": t2 - t1, **st, **batch["diag"], "games": len(finished),
-                       "timing_s": {k: round(v, 2) for k, v in sorted(self.timing.items())}}
+                       # 端到端：每秒真正进训练的样本数（并行时采样与更新重叠，它才是总速度）
+                       "samples_per_s": len(batch["act"]) / max(1e-9, t2 - t0),
+                       "collect_s": t_collect, "collect_wait_s": collect_wait, "learn_s": t2 - t1,
+                       "async": bool(executor), **st, **batch["diag"], "games": len(finished),
+                       "timing_s": {k: round(v, 2) for k, v in sorted({**ctiming, **self.timing}.items())}}
                 if finished:
                     rec.update(return_mean=float(np.mean([f["return"] for f in finished])),
                                floor_mean=float(np.mean([f["floor"] for f in finished])),
@@ -822,7 +997,8 @@ class Trainer:
                 if odd := [f for f in all_finished if f["reason"] in ("no_actions", "stall", "cap")]:
                     rec["anomalies"] = [anomaly_line(f, a.run, self.update) for f in odd[:5]]
                 log.write(json.dumps(rec) + "\n"); log.flush()
-                print(f"u{self.update} {rec['decisions_per_s']:.0f} dec/s collect {t_collect:.0f}s learn {t2 - t1:.0f}s "
+                print(f"u{self.update} {rec['samples_per_s']:.0f} samples/s collect {t_collect:.0f}s "
+                      f"(waited {collect_wait:.0f}s) learn {t2 - t1:.0f}s "
                       f"games {len(finished)} floor {rec.get('floor_mean', float('nan')):.1f} "
                       f"win {rec.get('win_rate', float('nan')):.3f} kl {st['kl']:.4f} ent {st['entropy']:.3f}", flush=True)
                 if time.time() - last_save > a.save_minutes * 60:
@@ -832,29 +1008,61 @@ class Trainer:
                 if a.max_updates and self.update >= a.max_updates:
                     break
         finally:
+            if fut is not None:
+                # 停止时后台还在采的那一批：等它采完（不超过一批的时间）再关进程，数据丢弃。
+                print("waiting for the batch being collected in the background...", flush=True)
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+            if executor:
+                executor.shutdown(wait=True)
             self.save()
             log.close()
             pool.close()
             print(f"saved {a.run} at update {self.update}")
 
     # ---------------------------------------------------------------- 测速与高压显存检查
+    def _bench_sample(self, pool, steps, groups, should_stop, keep_obs=None, keep_allowed=None):
+        """按正式训练的采样路径反复推进 8 步，直到 should_stop()；返回 (决策数, 最新局面)。"""
+        two_level = self.args.credit == "two-level"
+        n = 0
+        while not should_stop():
+            if len(groups) > 1:
+                buf, _, steps, _ = self._rollout_overlap(pool, groups, steps, 8, self.args.value_hidden, two_level)
+            else:
+                buf, _, steps, _ = self._rollout_lockstep(pool, steps, 8, self.args.value_hidden, two_level)
+            for packed, allowed in zip(buf["obs"], buf["allowed"]):
+                n += len(packed)
+                if keep_obs is not None:
+                    keep_obs += packed; keep_allowed += [x.copy() for x in allowed]
+        return n, steps
+
+    def _bench_sample_bg(self, pool, steps, groups, done):
+        ctx = torch.cuda.stream(self.actor_stream) if self.actor_stream is not None else contextlib.nullcontext()
+        with ctx:
+            return self._bench_sample(pool, steps, groups, done.is_set)
+
     def bench(self, seconds=60):
         """实测当前机器与规格下的采样速度、训练更新速度，并额外合成第三幕大局面检验后期显存是否安全。
         全程只按真实训练配置（开启排序与 micro_tokens）运行，不写任何检查点文件。"""
         a = self.args
-        pool = Pool(a.workers, a.games, a.seed, a.ascension, a.reward or None, a.practice, a.value_hidden)
+        pool = self.make_pool(a.seed)
         print(f"net {N.count_params(self.net) / 1e6:.1f}M params on {self.dev}; {a.workers} workers x {a.games} games")
         try:
             steps = pool.reset()
             n, t0 = 0, time.time()
             batch_obs, batch_allowed = [], []
-            while time.time() - t0 < seconds:
-                packed = [s.obs for s in steps]; allowed = [s.allowed for s in steps]
-                act, _, _ = self.policy(packed, allowed, [s.hidden for s in steps] if a.value_hidden else None)
-                batch_obs += packed; batch_allowed += [x.copy() for x in allowed]
-                steps = pool.act(act.tolist()); n += len(steps)
+            # 与正式训练同一条采样路径（DEVLOG 77：默认两组模拟进程轮流，--no-overlap 回到锁步）
+            groups = pool.halves() if a.overlap else [list(range(a.workers))]
+            self.ctiming.clear()
+            n, steps = self._bench_sample(pool, steps, groups, lambda: time.time() - t0 >= seconds,
+                                          batch_obs, batch_allowed)
             dt = time.time() - t0
-            print(f"sampling: {n / dt:.0f} decisions/s ({n} in {dt:.0f}s)")
+            tm = dict(self.ctiming)
+            print(f"sampling: {n / dt:.0f} decisions/s ({n} in {dt:.0f}s; overlap={'on' if len(groups) > 1 else 'off'}, "
+                  f"collate={a.collate}); main-thread seconds: wait for simulator {tm.get('collect_simulator', 0):.1f}, "
+                  f"prepare batches {tm.get('collect_prepare', 0):.1f}, network {tm.get('collect_network', 0):.1f}")
             m = min(len(batch_obs), a.minibatch)
             rng = np.random.default_rng(0)
             fake = {"obs": batch_obs[:m], "allowed": batch_allowed[:m],
@@ -885,6 +1093,9 @@ class Trainer:
                 self.timing.clear()
                 t1 = time.time(); st = self.learn(fake); dt2 = time.time() - t1
                 mem = st.get("gpu_memory_gib", {})
+                lt = dict(self.timing)
+                print(f"  learn seconds: prepare batches {lt.get('learn_prepare', 0):.1f}, network {lt.get('learn_network', 0):.1f}, "
+                      f"optimizer {lt.get('learn_optimizer', 0):.1f}")
                 print(f"update micro {micro} (tokens_cap={a.micro_tokens}): {m / dt2:.0f} samples/s per epoch "
                       f"({m} in {dt2:.1f}s; padded/real {st['learn_tokens']['padded_over_real']:.2f}; "
                       f"peak alloc {mem.get('peak_allocated', float('nan')):.2f} GiB, "
@@ -911,11 +1122,34 @@ class Trainer:
             print(f"late-game stress (M=192, K=64, C=64): "
                   f"peak alloc {smem.get('peak_allocated', float('nan')):.2f} GiB, "
                   f"peak reserved {smem.get('peak_reserved', float('nan')):.2f} / {smem.get('total', float('nan')):.1f} GiB")
-            a.epochs, a.target_kl, a.micro = saved
+            a.micro = saved[2]
             per_update = a.samples / (n / dt) + a.epochs * a.samples / (m / dt2)
-            print(f"estimate per update of {a.samples} samples x {a.epochs} epochs: {per_update / 60:.1f} min "
-                  f"(~{11.5 * 60 / (per_update / 60):.0f} updates in 11.5h; "
-                  f"{3600 * a.samples / per_update / 1e6:.2f}M decisions/hour)")
+            print(f"serial estimate per update of {a.samples} samples x {a.epochs} epochs: {per_update:.0f} s "
+                  f"({3600 * a.samples / per_update / 1e6:.2f}M samples/hour)")
+            if a.async_collect:
+                # 实测并行（DEVLOG 77）：后台线程采样的同时，主线程做一遍网络更新，两边都按"同时在跑"的速度计。
+                self._setup_actor()
+                done = threading.Event()
+                ex = ThreadPoolExecutor(max_workers=1)
+                fut = ex.submit(lambda: self._bench_sample_bg(pool, steps, groups, done))
+                try:
+                    if self.dev.type == "cuda":
+                        torch.cuda.empty_cache()
+                    t1 = time.time(); self.learn(fake); dt3 = time.time() - t1
+                finally:
+                    done.set()
+                    n3, steps = fut.result()
+                    dt_c = time.time() - t1          # 采样线程把手上那 8 步走完才停，按它实际跑的时长算
+                    ex.shutdown(wait=True)
+                    self.actor = self.actor_vnorm = self.actor_stream = None
+                rate_c, rate_l = n3 / dt_c, m / dt3
+                t_c, t_l = a.samples / rate_c, a.epochs * a.samples / rate_l
+                per_async = max(t_c, t_l)
+                print(f"parallel (sampling while updating): sampling {rate_c:.0f} decisions/s, update {rate_l:.0f} samples/s "
+                      f"per epoch -> per update: collect {t_c:.0f} s, learn {t_l:.0f} s, about {per_async:.0f} s "
+                      f"({3600 * a.samples / per_async / 1e6:.2f}M samples/hour, {per_update / per_async:.2f}x the serial estimate; "
+                      f"bottleneck: {'simulator/sampling' if t_c > t_l else 'GPU update'})")
+            a.epochs, a.target_kl = saved[0], saved[1]
         finally:
             pool.close()
 

@@ -19,8 +19,11 @@ class Progress:
     won: bool
 
 
-# win 1.6 (user 2026-11-24, DEVLOG 53): with 0.99 per floor a win is still worth about 1 seen from floor 1
-DEFAULT_WEIGHTS = {"floor": 0.01, "elite": 0.02, "boss": 0.1, "win": 1.6, "death": -0.1, "hp": 0.1}
+# DEVLOG 85（用户 2026-12-10，docs/plan.md 第 8 节）：整局奖励只剩通关 1，其余各项显式为 0，
+# 配合 --credit two-level --gamma-floor 1，价值头 V 估计"当前策略从这里通关的概率"。练习战输了记 0、
+# 赢了用战后局面的 V 收尾；stall / cap / 异常按死亡记 0。旧的 Zero-Search 数值仍可用 --reward 覆盖：
+# '{"floor": 0.01, "elite": 0.02, "boss": 0.1, "win": 1.6, "death": -0.1, "hp": 0.1}'（DEVLOG 53 及以前）。
+DEFAULT_WEIGHTS = {"floor": 0.0, "elite": 0.0, "boss": 0.0, "win": 1.0, "death": 0.0, "hp": 0.0}
 
 
 def _potential(x: Progress) -> float:

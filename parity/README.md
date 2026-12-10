@@ -2,9 +2,74 @@
 
 这里用备份的 **v0.111.0 / 41cef1ea 原生 DLL** 在 Godot 无界面模式中运行，通过本机 HTTP 读取决策和执行动作，再与 C++ 模拟器对照。不会修改 `artifacts/preserved-game-versions/` 中的游戏备份。
 
-当前模拟器 ruleset 为 **`native-41cef1ea-port-v31`**（局内概率核查见 [内容核查报告](../docs/content-audit.md)）；本轮静态怪物数值导出与动态规则修正见 [怪物数值核对报告](../docs/monster-number-audit.md)。
+当前模拟器 ruleset 为 **`native-41cef1ea-port-v38`**（局内概率核查见 [内容核查报告](../docs/content-audit.md)）；本轮静态怪物数值导出与动态规则修正见 [怪物数值核对报告](../docs/monster-number-audit.md)。
 
 **2026-11-18（America/Los_Angeles）已完成 31 个动作、32 个决策点的完整公共接口对照。** 铁甲 A10、种子 `PARITY0001`，从 Neow、首战一直到领金币/药水、卡牌奖励跳过后重开并领取，再返回地图；全部公共事实、网络输入张量和合法动作语义相符。双方末态 **51/80 HP、258 金币、12 张牌、Ashwater**。新原始帧与离线回归在 `fixtures/native-public-first-combat-rewards-parity0001-a10/`。这证明该轨迹的接口一致，不代表其他场景、整局或 A1–A10 所有规则一致。旧 24 步公开子集记录保持原样。
+
+## 原生测速原型（2026-11-30 America/Los_Angeles）
+
+此原型运行真实 DLL 和 Godot `--headless`，复用原生界面及动作流程，用独立存档比较 Fast / Instant。它**不是脱离 Godot 的纯逻辑引擎，也尚未替换训练模拟器**；没有启用 `NonInteractiveMode`、`TestMode` 或 AutoSlay 驱动。原宿主未设置 `STS2_HEADLESS_FAST_MODE` 时仍默认 Fast；测速启动器通过该变量显式选择模式。
+
+本轮实测汇总见 [headless-benchmark.json](../docs/headless-benchmark.json)，过程与覆盖范围见 [DEVLOG 第 63 节](../docs/DEVLOG.md)。汇总记录最终两组结果、同版宿主身份与原始报告路径；单次轨迹的往返时间不代表稳定训练吞吐。
+
+本机已核实 Steam 安装为 `v0.111.0 / 41cef1ea`：`/Users/yebohou/Library/Application Support/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.app`。arm64 `sts2.dll` 的 SHA-256 为 `9cb4f1ad8c9f284aa8fec3122ffd6d780bbf543d875c817abdd12ff63fbf12b4`。以下是 macOS 第一版命令，需先有与 Python 3.11 匹配的模拟器扩展。
+
+从仓库根目录编译并准备宿主，游戏安装只读：
+
+```sh
+cd /Users/yebohou/SlayTheModel
+bench_game="$HOME/Library/Application Support/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.app"
+
+DOTNET_CLI_HOME="$PWD/parity/stage/dotnet-home" \
+NUGET_PACKAGES="$HOME/.nuget/packages" \
+  artifacts/tools/dotnet-sdk/dotnet build parity/host-src/Sts2.HeadlessHost.csproj \
+  -c ExportRelease -p:UseSharedCompilation=false \
+  "-p:Sts2ManagedDir=$bench_game/Contents/Resources/data_sts2_macos_arm64"
+
+/opt/anaconda3/bin/python parity/stage.py --game "$bench_game" --platform macos
+```
+
+终端 A 启动 Fast 宿主，等到出现 `SLAY_HEADLESS_READY`：
+
+```sh
+cd /Users/yebohou/SlayTheModel
+/opt/anaconda3/bin/python parity/run_bench_host.py \
+  --game "$HOME/Library/Application Support/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.app" \
+  --mode fast --port 18779
+```
+
+终端 B 执行固定 31 个动作的首战及领奖序列；它会新建铁甲 A10 对局，并逐步核对公开状态子集和合法动作：
+
+```sh
+cd /Users/yebohou/SlayTheModel
+KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  /opt/anaconda3/bin/python parity/bench_native.py \
+  --url http://127.0.0.1:18779 --new-run --expect-mode fast \
+  --poll-interval 0.15 --reports parity/stage/benchmarks/fast
+```
+
+Fast 测完后，在终端 A 用 Ctrl-C 停止宿主，再启动新的 Instant 宿主；不要并行跑两组测速：
+
+```sh
+/opt/anaconda3/bin/python parity/run_bench_host.py \
+  --game "$HOME/Library/Application Support/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.app" \
+  --mode instant --port 18779
+```
+
+等新宿主就绪，再在终端 B 运行：
+
+```sh
+KMP_DUPLICATE_LIB_OK=TRUE OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  /opt/anaconda3/bin/python parity/bench_native.py \
+  --url http://127.0.0.1:18779 --new-run --expect-mode instant \
+  --poll-interval 0.15 --reports parity/stage/benchmarks/instant
+```
+
+**每次测速都要重启宿主并使用新 profile。** 启动器默认在 `parity/stage/bench-hosts/<模式>-<UTC时间>-<编号>/` 创建独立 `project/`、`launch.json` 和 `godot.log`；也可用 `--run-dir` 指定不存在或为空的目录。独立存档位于 `~/Library/Application Support/SlayTheModelParityBench-<UTC时间>-<编号>/`，准确路径写入 `launch.json`，不复用真实游戏存档。宿主核验 Godot 实际存档目录，测速脚本核验实际速度模式；启动器还清除遗留的测试场景、导出和 Sentry 环境开关。
+
+结果分别位于 `parity/stage/benchmarks/fast/<UTC时间>-<编号>/summary.json` 和 `instant/<UTC时间>-<编号>/summary.json`，同目录保留每一步原始状态、动作与比较结果。先检查 `complete`、`status`、实际模式和已对齐决策数；遇到差异或未支持状态会停止，不能将半途结果当作完整轨迹吞吐。
+
+计时口径：`native_roundtrip` 从提交动作到读到新的、连续两次一致的 ready 状态，包含 HTTP、Godot 执行、动画、宿主冷却/采集和客户端轮询，不含比较、模拟器编码及写报告；`sim_step` 只计模拟器推进，`sim_observation` 单列公开观察导出和共享编码。宿主启动、新局创建、比较耗时另列；`host_capture_delta` 是整段累计采集统计，与上述时间可能重叠，不能相加。因此二者耗时差不能直接解释为两种规则引擎的速度差。此脚本只核对 `subset`，不代表全部模型观察、整局或所有规则已通过原生对照。
 
 ## 本机编译和启动
 
@@ -76,7 +141,7 @@ bash parity/run_host.sh 18779 SlayTheModelParity20261118
 
 v12 新增 `train/spire_rl/public_obs.py`，协议 **`spire.public/1`**。两端公开事实经过同一个编码器，再由 `UnifiedNetConfig(observation_schema="spire.public/1")` 构造的同一个网络消费。旧 `obs.observe` / legacy 网络仍保留，新公共布局不会静默套用旧权重。新增能力包括：
 
-**2026-11-23 待验证**：`NativePublicObservation` 新增了充能球导出（`orbCapacity`、`orbs`），和本幕遭遇、牌面显示值、Osty 血量一样**尚未编译、未实跑**。旧录制按 `legacy_capture=True` 回放，这些字段在报告里标“未覆盖”。
+**2026-11-30 验证进展**：包含充能球导出（`orbCapacity`、`orbs`）、本幕遭遇、牌面显示值、Osty 和事件选项提示的最新宿主代码已整体编译成功，并在 Fast / Instant 下跑完首战轨迹。但此次测速只核对 `subset`，新增字段尚未逐项对拍，A2 / A6 原生端仍有缺口。旧录制按 `legacy_capture=True` 回放，缺失字段仍标“未覆盖”。
 
 - 完整牌实例、费用修饰、附魔/苦难、动态变量、公开牌堆、可推知的顶牌；能力显示、结构化意图、遗物计数、物理药槽与排队状态。
 - 地图公开图结构与房间、奖励和商店商品、事件当前页、卡牌选择上下限与预览状态。

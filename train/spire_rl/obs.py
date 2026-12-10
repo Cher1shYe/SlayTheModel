@@ -66,6 +66,7 @@ class UObs:
     cand_num: np.ndarray      # [C, CAND_NUM] float32
     in_combat: bool
     n_ctx: int = -1           # entities [0, n_ctx) are run-level (all of them out of combat)
+    cand_eff: np.ndarray | None = None  # [C] int64 effect-table owner of an event option (spire.public/1 only), 0 = none
 
     def __post_init__(self):
         if self.n_ctx < 0:

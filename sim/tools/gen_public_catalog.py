@@ -111,6 +111,23 @@ def build_catalog(*, include_relic_traits=True):
         if src.count("DamageCmd.Attack") > 1 or len(kinds) > 1: kinds = {"variable"}
         hits["CARD." + row["id"]] = kinds.pop()
     result["cardHits"] = hits
+    # Native CardModel.GainsBlock (shown as the Block hover tip; Nimble / Fresnel Lens eligibility,
+    # DEVLOG 82): "always" = overridden to true; "skill_variant" = Mad Science when its Tinker Time
+    # type is Skill; "parry" = Sovereign Blade while the owner has Parry.
+    gains = {}
+    for row in registry["cards"]:
+        path = NATIVE / "Cards" / (row["className"] + ".cs")
+        if not path.is_file():
+            continue
+        m = re.search(r"override bool GainsBlock\s*=>\s*([^;]+);", path.read_text())
+        if m:
+            expr = m[1].strip()
+            kind = {"true": "always", "TinkerTimeType == CardType.Skill": "skill_variant",
+                    "GetOwnerParryAmount(this) > 0m": "parry"}.get(expr)
+            if kind is None:
+                raise RuntimeError(f"unknown GainsBlock rule in {path.name}: {expr}")
+            gains["CARD." + row["id"]] = kind
+    result["cardGainsBlock"] = dict(sorted(gains.items()))
     result["encounterTags"] = {"ENCOUNTER." + row["id"]: sorted(row["tags"]) for row in registry["encounters"]}
     return result
 

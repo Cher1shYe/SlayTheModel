@@ -20,13 +20,18 @@ import numpy as np
 from .obs import UObs
 from . import public_derived as derived
 from . import public_tactics as tactics
+from . import effect_encoding
 
 SCHEMA_ID = "spire.public/1"
 # Derived feature layout (public_derived.py); bump on any change. Checkpoints record it.
 # 13: 全部 8 位先古统一走 neow_relic 直连遗物实体；补全全部事件/先古选项在界面上公开显示的动态/静态物品与数值（cand_t1/t2 + cand_num[523..536]）
-FEATURE_VERSION = 13  # 13: Ancient relic direct routing + event option visible items/deltas; 12: every numeric input bounded (DEVLOG 50); 11: channeled orbs; 10: A2/A4 fixes; 9: B player-side resolution
+FEATURE_VERSION = 15  # 15: structured effects (cand_eff option owner; effects catalog in CATALOG_SHA256; Whispering Hollow / RESIST hint fixes, DEVLOG 83-84); 14: map keeps only reachable points + current (DEVLOG 77); 13: Ancient relic direct routing + event option visible items/deltas; 12: every numeric input bounded (DEVLOG 50); 11: channeled orbs; 10: A2/A4 fixes; 9: B player-side resolution
 _CATALOG = json.loads(Path(__file__).with_name("public_catalog.json").read_text())
-CATALOG_SHA256 = hashlib.sha256(Path(__file__).with_name("public_catalog.json").read_bytes()).hexdigest()
+# Checkpoints record this hash: it covers the public catalog and, since FEATURE_VERSION 15, the
+# structured effect catalog the network embeds (effect_encoding.py), so a changed effect table
+# refuses an old checkpoint.
+CATALOG_SHA256 = hashlib.sha256(Path(__file__).with_name("public_catalog.json").read_bytes() + b"\0"
+                                + Path(__file__).with_name("public_effects.json").read_bytes()).hexdigest()
 _MODELS = _CATALOG["models"]
 _IDS = {category: {key: i + 1 for i, key in enumerate(keys)} for category, keys in _MODELS.items()}
 _VARIABLE_INDEX = {}
@@ -93,7 +98,9 @@ _STATIC_EVENT_OPTIONS: dict[str, dict[str, Any]] = {
     "ENDLESS_CONVEYOR.pages.ALL.options.JELLY_LIVER": {"goldDelta": -40},
     "ENDLESS_CONVEYOR.pages.ALL.options.FRIED_EEL": {"goldDelta": -40},
     "ENDLESS_CONVEYOR.pages.ALL.options.SUSPICIOUS_CONDIMENT": {"goldDelta": -40},
-    "FIELD_OF_MAN_SIZED_HOLES.pages.INITIAL.options.RESIST": {"goldDelta": 75, "cardId": "CARD.NORMALITY"},
+    # DEVLOG 83: no goldDelta. FieldOfManSizedHoles declares GoldVar(75) but Resist() never grants gold
+    # (native source and simulator agree); the option removes 2 cards and adds Normality.
+    "FIELD_OF_MAN_SIZED_HOLES.pages.INITIAL.options.RESIST": {"cardId": "CARD.NORMALITY"},
     "FIELD_OF_MAN_SIZED_HOLES.pages.INITIAL.options.ENTER_YOUR_HOLE": {"enchantment": "ENCHANTMENT.PERFECT_FIT"},
     "LUMINOUS_CHOIR.pages.INITIAL.options.REACH_INTO_THE_FLESH": {"cardId": "CARD.SPORE_MIND"},
     "PUNCH_OFF.pages.INITIAL.options.NAB": {"cardId": "CARD.INJURY"},
@@ -825,6 +832,33 @@ def _fill_event_hint(values: np.ndarray, opt: dict[str, Any], *, has_item: bool,
         values[base + 9 + _CHARACTER_POOLS.index(opt["characterPool"])] = 1.0
 
 
+def reachable_map_points(points, relics, moves=()) -> set[tuple[int, int]]:
+    """Map points still worth encoding (FEATURE_VERSION 14): where the player stands and every
+    point it can still reach. Before the first move of an act every point is kept. Winged Boots
+    with charges left (native WingedBoots.ShouldAllowFreeTravel: any point of the next row) make
+    every later row reachable. Targets of legal move actions are always kept. Uses only public
+    facts, so the native client computes the same set."""
+    by_key = {(p["row"], p["col"]): p for p in points}
+    current = [k for k, p in by_key.items() if p["current"]]
+    if not current:
+        return set(by_key)
+    row = current[0][0]
+    boots = any(r["modelId"] == "RELIC.WINGED_BOOTS" and r["counterVisible"] for r in relics)
+    kept = set(current)
+    if boots:
+        kept |= {k for k in by_key if k[0] > row}
+    stack = list(kept | set(moves))
+    kept |= set(moves)
+    while stack:
+        point = by_key.get(stack.pop())
+        for child in point["children"] if point else ():
+            key = (child["row"], child["col"])
+            if key not in kept:
+                kept.add(key)
+                stack.append(key)
+    return kept & set(by_key)
+
+
 def encode(state: PublicState) -> UObs:
     """Encode simulator/native PublicState with one numeric layout and action mask."""
     f = state.facts
@@ -891,8 +925,12 @@ def encode(state: PublicState) -> UObs:
             _sq(relic["counter"], 10), ("Normal", "Active", "Disabled").index(relic["status"])])
         owned_relic_refs.setdefault(relic["modelId"], r_idx)
     map_refs = {}
-    routes = derived.route_summary(f["map"])  # A5
+    routes = derived.route_summary(f["map"])  # A5 (computed on the whole act map)
+    moves = {(a.key.args[1], a.key.args[0]) for a in state.actions if a.key.kind == "move"}
+    kept = reachable_map_points(f["map"], f["relics"], moves)   # FEATURE_VERSION 14
     for point in f["map"]:
+        if (point["row"], point["col"]) not in kept:
+            continue
         index, row = add(5, values=[point["row"] / 18, point["col"] / 7, point["visited"], point["current"]])
         map_refs[(point["row"], point["col"])] = index
         row[4 + MAP_TYPES.index(enum(point["type"], MAP_TYPES, "map.type"))] = 1
@@ -905,7 +943,9 @@ def encode(state: PublicState) -> UObs:
         row[derived.ROUTE_OFFSET:derived.ROUTE_OFFSET + derived.ROUTE_WIDTH] = routes[(point["row"], point["col"])]
     for point in f["map"]:
         for child in point["children"]:
-            edges.append((map_refs[(point["row"], point["col"])], map_refs[(child["row"], child["col"])]))
+            parent_key, child_key = (point["row"], point["col"]), (child["row"], child["col"])
+            if parent_key in map_refs and child_key in map_refs:
+                edges.append((map_refs[parent_key], map_refs[child_key]))
     for second, boss in enumerate((r["boss"], r["secondBoss"])):
         if boss: add(6, model(boss, "ENCOUNTER", "run.boss"), [1, 0, 0, 0, 0, 0, 0, 0, 0, second])
     for name in sorted(act_rows):
@@ -1018,7 +1058,7 @@ def encode(state: PublicState) -> UObs:
         potion_refs[potion["slot"]] = index
     if not in_combat: n_ctx = len(rows)
     if not in_combat: previews = {}
-    types, c1, c2, nums = [], [], [], []
+    types, c1, c2, nums, effs = [], [], [], [], []
     def fingerprint(card):
         return _freeze({k:v for k,v in card.items() if k not in ("pile","position","knownTopPosition","selected","price","sold")+DISPLAY_KEYS})
     card_fp_refs = {}
@@ -1036,6 +1076,12 @@ def encode(state: PublicState) -> UObs:
             raise ObservationCoverageError(f"action[{index}].kind: unmapped {key.kind!r}")
         t1, t2, values = -1, -1, np.zeros(CAND_NUM, np.float32)
         args = key.args
+        eff = 0   # effect-table owner of an event / ancient option (effect_encoding, FEATURE_VERSION 15)
+        if key.kind in ("event_option", "neow_relic"):
+            opt_key = args[1] if key.kind == "event_option" else "RELIC." + args[0]
+            eff = effect_encoding.option_owner(opt_key)
+            if not eff:
+                raise ObservationCoverageError(f"action[{index}]: event option {opt_key!r} has no structured effect entry")
         if key.kind == "play":
             t1 = card_refs[args[0][0]]
             if len(args) > 1 and args[1] is not None: t2 = enemy_refs[args[1][0]]
@@ -1120,12 +1166,13 @@ def encode(state: PublicState) -> UObs:
                 _sq(preview["total_damage"], 50), _sq(preview["block"], 30), _sq(preview["energy_after"], 5),
                 _sq(preview["end_turn_loss"], 50), preview["lethal_after"], preview["unknown"],
                 _sq(preview["self_hp_loss"], 50)]
-        types.append(ACTION_KINDS.index(key.kind)); c1.append(t1); c2.append(t2); nums.append(values)
+        types.append(ACTION_KINDS.index(key.kind)); c1.append(t1); c2.append(t2); nums.append(values); effs.append(eff)
     out = UObs(np.asarray(kinds, np.int64), np.asarray(ids, np.int64), np.concatenate(blocks)[:len(rows)].copy(),
         np.asarray(edges, np.int64).reshape(-1, 2), g, player_row, np.asarray(types, np.int64),
         np.arange(len(types), dtype=np.int64), np.asarray(c1, np.int64), np.asarray(c2, np.int64),
         np.asarray(nums, np.float32).reshape(-1, CAND_NUM), in_combat, n_ctx)
     out.schema_id = SCHEMA_ID
+    out.cand_eff = np.asarray(effs, np.int64)
     return out
 
 

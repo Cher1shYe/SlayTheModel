@@ -25,6 +25,12 @@ int main() {
     check(!card_can_transform_from_deck(make_card(CardId::ASCENDERS_BANE, false, 8)),
           "eternal curse cannot transform");
     check(!card_can_enchant(defend, EnchantmentId::VIGOROUS), "vigorous needs attack");
+    // DEVLOG 82: Nimble follows native GainsBlock for every compiled card (other characters' block cards
+    // reach an Ironclad deck through Prismatic Gem / Dingy Rug rewards, e.g. with Fresnel Lens).
+    check(card_can_enchant(make_card(CardId::BACKFLIP, false, 20), EnchantmentId::NIMBLE), "nimble backflip");
+    check(card_can_enchant(make_card(CardId::DEFEND_SILENT, false, 21), EnchantmentId::NIMBLE), "nimble defend silent");
+    check(card_can_enchant(make_card(CardId::SURVIVOR, true, 22), EnchantmentId::NIMBLE), "nimble survivor+");
+    check(!card_can_enchant(make_card(CardId::NEUTRALIZE, false, 23), EnchantmentId::NIMBLE), "nimble needs block");
     check(!card_apply_enchantment(strike, EnchantmentId::SOWN, 0), "zero amount rejected");
     check(card_apply_enchantment(strike, EnchantmentId::VIGOROUS, 8), "vigorous applied");
     check(!card_apply_enchantment(strike, EnchantmentId::SOWN, 1), "second enchantment rejected");

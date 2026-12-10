@@ -57,7 +57,12 @@ public sealed class HeadlessHttpServer : IDisposable
             }
             else if (request.HttpMethod == "GET" && path == "/api/health")
             {
-                await WriteAsync(context, 200, JsonSerializer.Serialize(new { ok = true, pid = Environment.ProcessId }, HeadlessJson.Options));
+                // 运行元数据不进入策略观察，也不参与决策 revision 的比较。
+                await WriteAsync(context, 200, JsonSerializer.Serialize(new { ok = true, pid = Environment.ProcessId,
+                    fastMode = NativeBootstrap.FastMode, startupElapsedMs = NativeBootstrap.StartupElapsedMs,
+                    gameDllSha256 = NativeBootstrap.GameDllSha256,
+                    workingSetBytes = System.Diagnostics.Process.GetCurrentProcess().WorkingSet64,
+                    captureCount = _bridge.CaptureCount, captureElapsedMs = _bridge.CaptureElapsedMs }, HeadlessJson.Options));
             }
             else if (request.HttpMethod == "POST" && path is "/api/new" or "/api/action")
             {

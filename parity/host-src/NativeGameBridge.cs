@@ -41,6 +41,12 @@ public sealed partial class NativeGameBridge
     private bool _starting;
     private string? _error;
     private string? _captureError;
+    private long _captureCount;
+    private long _captureTicks;
+
+    // 只用于独立测速；不放进公共状态，避免计时变化制造虚假的新决策。
+    public long CaptureCount => Interlocked.Read(ref _captureCount);
+    public double CaptureElapsedMs => Interlocked.Read(ref _captureTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 
     public NativeGameBridge(Node host, Func<NewRunRequest, Task> startNewRun)
     {
@@ -146,6 +152,7 @@ public sealed partial class NativeGameBridge
 
     private void Capture()
     {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             var frame = new HeadlessState { Status = "ready", Title = "杀戮尖塔 2", Log = [.. _log], Error = _error };
@@ -187,7 +194,18 @@ public sealed partial class NativeGameBridge
             bool relicAnimating = RunManager.Instance.DebugOnlyGetState()?.Players
                 .SelectMany(player => player.Relics)
                 .Any(relic => NativeView.Get(relic, "IsActivating") is true) == true;
-            if (Environment.TickCount64 < _inputCooldown || relicAnimating)
+            // 地图退到后台后仍可能在换房：此时旧事件控件还可见，
+            // 不能把“新楼层数据 + 旧房间按钮”误报为下一决策。
+            bool changingRoom = NGame.Instance?.Transition?.InTransition == true
+                || NMapScreen.Instance?.IsTraveling == true;
+            // RevealIntents 启动淡入便返回；队列空不代表公开意图已稳定。
+            // 等原生淡入/淡出完成，不提前读取仍隐藏的意图，也不按固定秒数猜测。
+            bool intentsAnimating = CombatManager.Instance.IsInProgress
+                && NativeView.Nodes(_host.GetTree().Root).OfType<NCreature>()
+                    .Where(NativeView.Visible)
+                    .Any(node => NativeView.Get(node, "_intentFadeTween") is Tween tween
+                        && GodotObject.IsInstanceValid(tween) && tween.IsValid() && tween.IsRunning());
+            if (Environment.TickCount64 < _inputCooldown || relicAnimating || changingRoom || intentsAnimating)
             {
                 frame.Status = "busy";
                 foreach (var action in frame.Actions) action.Disabled = true;
@@ -213,6 +231,11 @@ public sealed partial class NativeGameBridge
             _bindings.Clear();
             _state = new HeadlessState { Revision = ++_revision, Status = "error", Error = message, Log = [.. _log] };
             Volatile.Write(ref _latestJson, JsonSerializer.Serialize(_state, HeadlessJson.Options));
+        }
+        finally
+        {
+            Interlocked.Increment(ref _captureCount);
+            Interlocked.Add(ref _captureTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
         }
     }
 

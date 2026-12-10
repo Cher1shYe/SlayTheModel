@@ -73,7 +73,7 @@ def play(net, device, seeds, workers, games, ascension, sample=False, infer_batc
             lengths = entity_lengths(live_obs) if len(live) > 1 else None
             for sub in microbatches(np.arange(len(live)), infer_batch, lengths, infer_tokens if amp else 0):
                 idx = [live[int(j)] for j in sub]
-                b = N.collate([unpack(steps[i].obs) for i in idx], pad_to=pad_to, pin_memory=amp).to(device, non_blocking=amp)
+                b = N.collate_packed([steps[i].obs for i in idx], pad_to=pad_to, pin_memory=amp).to(device, non_blocking=amp)
                 allowed = torch.zeros_like(b.cmask)
                 for row, i in enumerate(idx):
                     allowed[row, :len(steps[i].allowed)] = torch.from_numpy(steps[i].allowed).to(device)

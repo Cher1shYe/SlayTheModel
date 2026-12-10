@@ -54,6 +54,7 @@ class UnifiedNetConfig:
     dropout: float = 0.0
     observation_schema: str = "legacy"
     value_hidden: bool = False      # training-only value input; the policy never reads it
+    effects: bool = True            # structured effects (DEVLOG 84); only used with observation_schema="spire.public/1"
 
 
 @dataclass
@@ -85,6 +86,7 @@ class UBatch:
     cnum: torch.Tensor        # [B, C, CAND_NUM]
     cmask: torch.Tensor       # [B, C]
     hidden: torch.Tensor | None = None  # [B, HIDDEN_CARDS] value-only hidden input
+    cand_eff: torch.Tensor | None = None  # [B, C] effect-table owner of an event option, 0 = none
 
     def to(self, device, non_blocking: bool = False) -> "UBatch":
         return UBatch(**{k: None if v is None else v.to(device, non_blocking=non_blocking)
@@ -144,6 +146,7 @@ def collate(obs: list[uo.UObs], pad_to: int = 1, pin_memory: bool = False) -> UB
     c_mask[:, 0] = True
     ctype = np.zeros((b, c_max), np.int64); ct1 = np.full((b, c_max), -1, np.int64); ct2 = np.full((b, c_max), -1, np.int64)
     cnum = np.zeros((b, c_max, uo.CAND_NUM), np.float32); cmask = np.zeros((b, c_max), bool)
+    cand_eff = np.zeros((b, c_max), np.int64)
     src, dst = [], []
     for i, o in enumerate(obs):
         m = o.n_ctx
@@ -156,6 +159,7 @@ def collate(obs: list[uo.UObs], pad_to: int = 1, pin_memory: bool = False) -> UB
         q = len(o.cand_type)
         ctype[i, :q] = o.cand_type; ct1[i, :q] = remap(o.cand_t1); ct2[i, :q] = remap(o.cand_t2)
         cnum[i, :q] = o.cand_num; cmask[i, :q] = True
+        if getattr(o, "cand_eff", None) is not None: cand_eff[i, :q] = o.cand_eff
         if len(o.edges):
             src.append(o.edges[:, 0] + i * m_max); dst.append(o.edges[:, 1] + i * m_max)
     t = torch.from_numpy
@@ -164,15 +168,169 @@ def collate(obs: list[uo.UObs], pad_to: int = 1, pin_memory: bool = False) -> UB
     out = UBatch(t(kind), t(ids), t(num), t(mask), e_src, e_dst, t(c_kind), t(c_ids), t(c_num), t(c_mask),
                  t(np.stack([o.global_row for o in obs])), t(np.stack([o.player_row for o in obs])),
                  torch.tensor([float(o.in_combat) for o in obs]), torch.tensor([o.act for o in obs]),
-                 t(ctype), t(ct1), t(ct2), t(cnum), t(cmask))
+                 t(ctype), t(ct1), t(ct2), t(cnum), t(cmask), cand_eff=t(cand_eff))
     return out.pin_memory() if pin_memory else out
+
+
+def collate_packed(packed: list[dict], pad_to: int = 1, pin_memory: bool = False) -> UBatch:
+    """Same batch as ``collate([rollout.unpack(d) for d in packed])``, built straight from the
+    sparse packed form (DEVLOG 77). The unpack path first expands every sample to a dense
+    [entities x NUM] array (98% zeros) and then copies it again into the padded batch; here each
+    stored non-zero is written once into the batch array. The result is bit-identical (see
+    tests/test_collate_packed.py); ``--collate unpack`` in ppo.py keeps the old path."""
+    names = {d["schema_id"] for d in packed}
+    if len(names) != 1:
+        raise ValueError("cannot mix observation schemas in one policy batch")
+    name = names.pop()
+    uo_ = _schema(name)
+    offs = _offsets(name)
+    b = len(packed)
+    m_raw = max(1, max(d["n_ctx"] for d in packed))
+    k_raw = 1 + max(len(d["kind"]) - d["n_ctx"] for d in packed)
+    m_max = _align_up(m_raw, pad_to)
+    k_max = (min(8, pad_to) if (pad_to > 1 and k_raw == 1) else _align_up(k_raw, pad_to))
+    c_max = max(1, max(len(d["cand_type"]) for d in packed))
+    g_width = int(packed[0]["global_row"][0][0])
+    p_width = int(packed[0]["player_row"][0][0])
+    kind = np.zeros((b, m_max), np.int64); ids = np.zeros((b, m_max), np.int64)
+    num = np.zeros((b, m_max, uo_.NUM), np.float32); mask = np.zeros((b, m_max), bool)
+    c_kind = np.zeros((b, k_max), np.int64); c_ids = np.zeros((b, k_max), np.int64)
+    c_num = np.zeros((b, k_max, uo_.NUM), np.float32); c_mask = np.zeros((b, k_max), bool)
+    c_mask[:, 0] = True
+    ctype = np.zeros((b, c_max), np.int64); ct1 = np.full((b, c_max), -1, np.int64); ct2 = np.full((b, c_max), -1, np.int64)
+    cnum = np.zeros((b, c_max, uo_.CAND_NUM), np.float32); cmask = np.zeros((b, c_max), bool)
+    cand_eff = np.zeros((b, c_max), np.int64)
+    g_rows = np.zeros((b, g_width), np.float32); p_rows = np.zeros((b, p_width), np.float32)
+    in_combat = np.zeros(b, np.float32); act = np.zeros(b, np.int64)
+    src, dst = [], []
+    for i, d in enumerate(packed):
+        m = d["n_ctx"]
+        kind_a = np.asarray(d["kind"], np.int64); id_a = np.asarray(d["id"], np.int64)
+        kind[i, :m] = kind_a[:m]; ids[i, :m] = id_a[:m] + offs[kind_a[:m]]; mask[i, :m] = True
+        k = len(kind_a) - m
+        if k:
+            c_kind[i, 1:k + 1] = kind_a[m:]; c_ids[i, 1:k + 1] = id_a[m:] + offs[kind_a[m:]]
+            c_mask[i, 1:k + 1] = True
+        shape, idx, vals = d["num"]
+        if len(idx):
+            if shape[1] != uo_.NUM:
+                raise ValueError(f"entity row width {shape[1]} != schema NUM {uo_.NUM}")
+            idx = idx.astype(np.int64)
+            row, col = idx // shape[1], idx % shape[1]
+            ctx = row < m
+            num[i, row[ctx], col[ctx]] = vals[ctx]
+            cmb = ~ctx
+            c_num[i, row[cmb] - m + 1, col[cmb]] = vals[cmb]
+        remap = lambda t: np.where(t < 0, -1, np.where(t < m, t, m_max + 1 + (t - m)))
+        q = len(d["cand_type"])
+        ctype[i, :q] = d["cand_type"]
+        ct1[i, :q] = remap(np.asarray(d["cand_t1"])); ct2[i, :q] = remap(np.asarray(d["cand_t2"]))
+        cmask[i, :q] = True
+        if d.get("cand_eff") is not None: cand_eff[i, :q] = d["cand_eff"]
+        shape, idx, vals = d["cand_num"]
+        if len(idx):
+            idx = idx.astype(np.int64)
+            cnum[i, idx // shape[1], idx % shape[1]] = vals
+        _, idx, vals = d["global_row"]
+        g_rows[i, idx] = vals
+        _, idx, vals = d["player_row"]
+        p_rows[i, idx] = vals
+        in_combat[i] = float(d["in_combat"])
+        act[i] = int(np.argmax(g_rows[i, _LEGACY_ACT0:_LEGACY_ACT0 + 3]))    # == UObs.act
+        edges = d["edges"]
+        if len(edges):
+            src.append(edges[:, 0] + i * m_max); dst.append(edges[:, 1] + i * m_max)
+    t = torch.from_numpy
+    e_src = t(np.concatenate(src)) if src else torch.zeros(0, dtype=torch.long)
+    e_dst = t(np.concatenate(dst)) if dst else torch.zeros(0, dtype=torch.long)
+    out = UBatch(t(kind), t(ids), t(num), t(mask), e_src, e_dst, t(c_kind), t(c_ids), t(c_num), t(c_mask),
+                 t(g_rows), t(p_rows), t(in_combat), t(act), t(ctype), t(ct1), t(ct2), t(cnum), t(cmask),
+                 cand_eff=t(cand_eff))
+    return out.pin_memory() if pin_memory else out
+
+
+_LEGACY_ACT0 = uo.G_ACT0   # UObs.act reads the act one-hot at this offset for every schema
+
+
+class EffectEncoder(nn.Module):
+    """结构化效果表的编码（DEVLOG 84，静态表见 effect_encoding.py）。
+
+    每条条款 = 时机 + 动作 + 对象 + 共享事件词（时机与动作各一个） + 数值（种类、变量名、常数投影）
+    + 条件词 + 引用的模型嵌入；同一拥有者的条款求和后除以 sqrt(条数)。第二遍给引用的条款加上
+    被引用者自己的效果（例如黑暗之拥这张牌"施加黑暗之拥能力"带上能力的"有牌被消耗时抽牌"），
+    只展开一层，不会循环。输出是 [拥有者数, d] 的表：前 N_MODELS 行按模型编号，之后是事件选项。
+    ``model`` 是按模型编号共享的身份嵌入：实体加它，条款的引用也用它，所以"施加某能力"的牌与
+    身上的那个能力在输入上共享成分。全部随机初始化（从零训练，不需要零初始化保持旧输出）。"""
+
+    def __init__(self, d: int, schema):
+        super().__init__()
+        from . import effect_encoding as ee
+        tab = ee.tables()
+        n = tab["sizes"]
+        for name in ("owner", "when", "do", "to", "ref", "event_when", "event_do", "amount_kind", "amount_var",
+                     "amount_value", "cond_word", "cond_model", "owner_scale", "owner_known"):
+            # 前缀 c_：buffer 名不能与 nn.Module 的属性重名（"to" 就是 Module.to）
+            self.register_buffer("c_" + name, torch.from_numpy(np.ascontiguousarray(tab[name])), persistent=False)
+        self.n_owners = n["owners"]
+        self.when_emb = nn.Embedding(n["when"], d)
+        self.do_emb = nn.Embedding(n["do"], d)
+        self.to_emb = nn.Embedding(n["to"], d)
+        self.event_emb = nn.Embedding(n["event"], d, padding_idx=0)
+        self.amount_kind_emb = nn.Embedding(len(ee.AMOUNT_KINDS), d)
+        self.var_emb = nn.Embedding(n["var"], d, padding_idx=0)
+        self.amount_proj = nn.Linear(2, d)
+        self.cond_emb = nn.Embedding(n["cond"], d, padding_idx=0)
+        self.model = nn.Embedding(n["models"], d, padding_idx=0)
+        self.ref_proj = nn.Linear(d, d)
+        self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d))
+        # 有条目（哪怕为空，如 Clumsy、"离开"）与没有条目（其他职业的牌、怪物）区分开
+        self.known = nn.Parameter(torch.randn(d) * 0.02)
+        # 实体种类 -> 该种类模型编号的类别起点（-1 = 这种实体没有模型身份，如地图点、玩家行）
+        start, _, _ = ee.model_layout()
+        kind_start = [start[c] if c in start else -1 for c in schema._KIND_CATEGORY]
+        self.register_buffer("kind_start", torch.tensor(kind_start, dtype=torch.long), persistent=False)
+        self.register_buffer("kind_offset", torch.from_numpy(_offsets(schema.SCHEMA_ID)), persistent=False)
+        card_kinds = [c == "CARD" for c in schema._KIND_CATEGORY]
+        self.register_buffer("card_kind", torch.tensor(card_kinds, dtype=torch.bool), persistent=False)
+        # 牌上的附魔：实体行里的 one-hot 列 -> 附魔的模型编号（只对牌类实体读这些列）
+        cols = [schema._enchantment_offset(i) for i in range(1, len(schema.ENCHANTMENTS))]
+        models = [ee.model_index("ENCHANTMENT." + name) for name in schema.ENCHANTMENTS[1:]]
+        if not all(models):
+            raise ValueError("enchantment missing from public_catalog")
+        self.register_buffer("ench_cols", torch.tensor(cols, dtype=torch.long), persistent=False)
+        self.register_buffer("ench_models", torch.tensor(models, dtype=torch.long), persistent=False)
+
+    def table(self) -> torch.Tensor:
+        """[拥有者数, d] 效果向量（FP32）：无条款的拥有者只有"有条目"标记，没有条目的为 0。"""
+        with torch.autocast(self.c_owner.device.type, enabled=False):
+            c = (self.when_emb(self.c_when) + self.do_emb(self.c_do) + self.to_emb(self.c_to)
+                 + self.event_emb(self.c_event_when) + self.event_emb(self.c_event_do)
+                 + self.amount_kind_emb(self.c_amount_kind) + self.var_emb(self.c_amount_var)
+                 + self.amount_proj(self.c_amount_value)
+                 + self.cond_emb(self.c_cond_word).sum(1) + self.model(self.c_cond_model).sum(1)
+                 + self.model(self.c_ref))
+            scale = self.c_owner_scale[:, None]
+            base = torch.zeros(self.n_owners, c.shape[1], device=c.device).index_add_(0, self.c_owner, c) * scale
+            c = c + self.ref_proj(base[self.c_ref]) * (self.c_ref > 0)[:, None]
+            eff = torch.zeros_like(base).index_add_(0, self.c_owner, c) * scale
+            return self.out(eff) * (scale > 0) + self.known * self.c_owner_known[:, None]
+
+    def entity(self, kind: torch.Tensor, ids: torch.Tensor, num: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+        """加到实体嵌入上的部分：模型身份嵌入 + 效果向量（牌再加上它附魔的两项）。"""
+        start = self.kind_start[kind]
+        local = ids - self.kind_offset[kind]
+        model = torch.where((start >= 0) & (local > 0), start + local, torch.zeros_like(ids))
+        out = self.model(model) + table[model]
+        # 不用 ench.any() 跳过：那会让 GPU 同步（DEVLOG 61 去掉了每小批同步）；[*, 21] @ [21, d] 很便宜
+        ench = num[..., self.ench_cols].float() * self.card_kind[kind][..., None]
+        return out + ench @ (self.model(self.ench_models) + table[self.ench_models])
 
 
 class UnifiedNet(nn.Module):
     def __init__(self, cfg: UnifiedNetConfig | None = None):
         super().__init__()
         self.cfg = cfg = cfg or UnifiedNetConfig()
-        self.observation_schema = uo = _schema(cfg.observation_schema)
+        uo = _schema(cfg.observation_schema)
         d = cfg.dim
         self.kind_emb = nn.Embedding(uo.KINDS, d)
         self.id_emb = nn.Embedding(int(sum(uo.vocab_sizes())), d)
@@ -205,8 +363,15 @@ class UnifiedNet(nn.Module):
             self.hidden_value = nn.Sequential(nn.Linear(d + 64 * HIDDEN_CARDS, d), nn.GELU(), nn.Linear(d, 1))
         self.type_emb = nn.Embedding(uo.CAND_TYPES, d)
         self.cnum_proj = nn.Linear(uo.CAND_NUM, d)
+        self.effects = EffectEncoder(d, uo) if cfg.effects and cfg.observation_schema != "legacy" else None
         self.ref = nn.Parameter(torch.zeros(2, d))
         self.cand_mlp = nn.Sequential(nn.Linear(3 * d, d), nn.GELU(), nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+
+    @property
+    def observation_schema(self):
+        """观察布局模块。不存成属性：模块对象不能被 copy.deepcopy（ppo._setup_actor 复制采样网络时会报
+        "cannot pickle 'module' object"，DEVLOG 84 发现）。"""
+        return _schema(self.cfg.observation_schema)
 
     @staticmethod
     def _fp32(module, x):
@@ -224,17 +389,23 @@ class UnifiedNet(nn.Module):
             return torch.get_autocast_dtype(dev_type)
         return x.dtype
 
-    def _embed(self, kind, ids, num, is_combat: bool = False):
-        """实体嵌入 = 实体大类嵌入 + 具体物品 ID 嵌入 + 数值特征线性投影。
+    def _embed(self, kind, ids, num, is_combat: bool = False, eff_table=None):
+        """实体嵌入 = 实体大类嵌入 + 具体物品 ID 嵌入 + 数值特征线性投影
+        （+ 模型身份嵌入与结构化效果向量，DEVLOG 84）。
         局外实体只走 macro_proj，战斗实体只走 combat_proj（原先两边都算一遍再丢掉一半）。"""
         uo = self.observation_schema
         numx = (self._fp32(self.combat_proj, num) if is_combat
                 else self._fp32(self.macro_proj, num[..., :uo.MACRO_NUM]))
-        return self.in_norm(self.kind_emb(kind) + self.id_emb(ids) + numx)
+        x = self.kind_emb(kind) + self.id_emb(ids) + numx
+        if self.effects is not None:
+            if eff_table is None:
+                eff_table = self.effects.table()
+            x = x + self.effects.entity(kind, ids, num, eff_table)
+        return self.in_norm(x)
 
-    def encode_context(self, b: UBatch) -> tuple[torch.Tensor, torch.Tensor]:
+    def encode_context(self, b: UBatch, eff_table=None) -> tuple[torch.Tensor, torch.Tensor]:
         """编码局外上下文 [B, M, d]（牌组、遗物、地图节点及连边消息传递、Boss、商店/事件选项）。"""
-        x = self._embed(b.kind, b.ids, b.num, is_combat=False)
+        x = self._embed(b.kind, b.ids, b.num, is_combat=False, eff_table=eff_table)
         if b.edge_src.numel():
             bsz, n, d = x.shape
             flat = x.reshape(bsz * n, d)
@@ -257,11 +428,13 @@ class UnifiedNet(nn.Module):
         ``need_aux=False`` 时跳过 PPO 训练和评估完全不用的 q_head / aux_head 辅助头，节省算力。"""
         if ctx is not None and self.cfg.observation_schema != "legacy":
             raise ValueError("public context includes live visible relic/selection state; recompute it for each decision")
-        cx, cmask_ctx = self.encode_context(b) if ctx is None else ctx
+        eff_table = self.effects.table() if self.effects is not None else None
+        cx, cmask_ctx = self.encode_context(b, eff_table) if ctx is None else ctx
         body_dt = cx.dtype
         summary = self.summary.to(dtype=body_dt).expand(b.c_kind.shape[0], -1, -1)
         if b.c_kind.shape[1] > 1:
-            y_rest = self._embed(b.c_kind[:, 1:], b.c_ids[:, 1:], b.c_num[:, 1:], is_combat=True).to(dtype=body_dt)
+            y_rest = self._embed(b.c_kind[:, 1:], b.c_ids[:, 1:], b.c_num[:, 1:], is_combat=True,
+                                 eff_table=eff_table).to(dtype=body_dt)
             y = torch.cat([summary, y_rest], 1)
         else:
             y = summary
@@ -280,6 +453,8 @@ class UnifiedNet(nn.Module):
             return (g * (t >= 0)[..., None]).float()
         cand = (self.type_emb(b.ctype) + self._fp32(self.cnum_proj, b.cnum) + gather(b.ct1) + gather(b.ct2)
                 + (b.ct1 >= 0)[..., None] * self.ref[0] + (b.ct2 >= 0)[..., None] * self.ref[1])
+        if eff_table is not None and b.cand_eff is not None:
+            cand = cand + eff_table[b.cand_eff]          # event / ancient option effects (row 0 = none = 0)
         sc = s[:, None].expand_as(cand)
         scores = self._fp32(self.cand_mlp, torch.cat((cand, sc, cand * sc), -1))[..., 0]
         logp = torch.log_softmax(scores.masked_fill(~b.cmask, float("-inf")), -1)

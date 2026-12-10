@@ -41,6 +41,7 @@ def pack(o) -> dict:
         idx = np.flatnonzero(flat).astype(np.int32)
         out[k] = (a.shape, idx, flat[idx])
     out["in_combat"], out["n_ctx"], out["schema_id"] = o.in_combat, o.n_ctx, o.schema_id
+    out["cand_eff"] = getattr(o, "cand_eff", None)
     return out
 
 
@@ -52,7 +53,7 @@ def unpack(d):
         a = np.zeros(int(np.prod(shape)), np.float32)
         a[idx] = vals
         kw[k] = a.reshape(shape)
-    o = UObs(**kw, in_combat=d["in_combat"], n_ctx=d["n_ctx"])
+    o = UObs(**kw, in_combat=d["in_combat"], n_ctx=d["n_ctx"], cand_eff=d.get("cand_eff"))
     o.schema_id = d["schema_id"]
     return o
 
@@ -397,6 +398,21 @@ class Pool:
         for w, c in enumerate(self.conns):
             c.send(("act", actions[w * self.games:(w + 1) * self.games]))
         return [s for c in self.conns for s in c.recv()]
+
+    # Overlapped sampling (DEVLOG 77): the trainer steps two halves of the workers in turn, so
+    # the GPU scores one half while the other half simulates.
+    def halves(self) -> list[list[int]]:
+        """Worker index lists of the two groups (one group if there is a single worker)."""
+        n = len(self.conns)
+        return [list(range(n))] if n < 2 else [list(range(n // 2)), list(range(n // 2, n))]
+
+    def send(self, workers, actions) -> None:
+        """Send ``actions`` (``len(workers) * games``, in worker order) without waiting."""
+        for j, w in enumerate(workers):
+            self.conns[w].send(("act", actions[j * self.games:(j + 1) * self.games]))
+
+    def recv(self, workers) -> list[Step]:
+        return [s for w in workers for s in self.conns[w].recv()]
 
     def close(self):
         for c in self.conns:

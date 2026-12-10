@@ -1,6 +1,8 @@
 using System.Reflection;
 using System.Text;
 using System.Security.Cryptography;
+using System.Diagnostics;
+using System.Globalization;
 using Godot;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Localization;
@@ -18,9 +20,13 @@ public static class NativeBootstrap
     public const string GameVersion = "v0.111.0";
     public const string GameCommit = "41cef1ea";
     public static string GameDllSha256 { get; private set; } = "";
+    public static string FastMode { get; private set; } = "uninitialized";
+    public static double StartupElapsedMs { get; private set; }
 
     public static async Task InitializeAsync(Node host)
     {
+        long startupStarted = Stopwatch.GetTimestamp();
+        var requestedFastMode = NativeHostConfig.ReadFastMode();
         GameDllSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(typeof(NGame).Assembly.Location))).ToLowerInvariant();
         if (GameDllSha256 != "9cb4f1ad8c9f284aa8fec3122ffd6d780bbf543d875c817abdd12ff63fbf12b4"
             && GameDllSha256 != "71eec3ba5e0c640fc0cf0758517faf5f2ff039bea21966b22b23f2c427c7a09f")
@@ -74,7 +80,13 @@ public static class NativeBootstrap
             SaveManager.Instance.ObtainEpochOverride(epoch, EpochState.Revealed);
         SaveManager.Instance.SetFtuesEnabled(false);
         SaveManager.Instance.PrefsSave.IsLongPressEnabled = false;
-        SaveManager.Instance.PrefsSave.FastMode = MegaCrit.Sts2.Core.Settings.FastModeType.Fast;
+        // 原生启动会把持久化的 Instant 重置成 Fast，必须在启动完成后设置。
+        // 这里只启用原生速度选项，不启用 AutoSlay 或 NonInteractiveMode。
+        SaveManager.Instance.PrefsSave.FastMode = requestedFastMode;
+        FastMode = SaveManager.Instance.PrefsSave.FastMode.ToString().ToLowerInvariant();
+        StartupElapsedMs = Stopwatch.GetElapsedTime(startupStarted).TotalMilliseconds;
+        GD.Print("SLAY_HEADLESS_FAST_MODE " + FastMode);
+        GD.Print("SLAY_HEADLESS_STARTUP_MS " + StartupElapsedMs.ToString("F3", CultureInfo.InvariantCulture));
         GD.Print("SLAY_HEADLESS_NATIVE_INITIALIZED");
     }
 

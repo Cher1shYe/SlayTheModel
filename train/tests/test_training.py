@@ -59,8 +59,21 @@ def test_stall_and_cap_are_losses():
     assert d.decide(s).verdict == "cap"
 
 
-def test_reward_terms():
+_OLD_REWARD = {"floor": 0.01, "elite": 0.02, "boss": 0.1, "win": 1.6, "death": -0.1, "hp": 0.1}   # DEVLOG 53-84
+
+
+def test_default_reward_is_win_only():
+    """DEVLOG 85: only a win scores; floors, elites, bosses, HP and death are 0."""
     r = rewards.Reward()
+    assert r.weights == {"floor": 0.0, "elite": 0.0, "boss": 0.0, "win": 1.0, "death": 0.0, "hp": 0.0}
+    a = rewards.Progress(5, 50, 80, 0, 0, False, False)
+    assert r(a, rewards.Progress(17, 10, 80, 2, 1, False, False))[0] == 0.0
+    assert r(a, rewards.Progress(5, 0, 80, 0, 0, True, False))[0] == 0.0
+    assert r(a, rewards.Progress(49, 60, 80, 0, 4, True, True))[0] == 1.0
+
+
+def test_reward_terms():
+    r = rewards.Reward({"floor": 0.01, "elite": 0.02, "boss": 0.1, "win": 1.6, "death": -0.1, "hp": 0.1})
     a = rewards.Progress(5, 50, 80, 0, 0, False, False)
     total, parts = r(a, rewards.Progress(6, 40, 80, 1, 0, False, False))
     assert abs(parts["floor"] - 0.01) < 1e-9 and abs(parts["elite"] - 0.02) < 1e-9
@@ -143,7 +156,8 @@ def test_practice_game_win_bootstraps_and_loss_scores_death():
     pool = rollout.PracticePool(1)
     kind = "boss" if original.combat_is_boss else "elite" if original.combat_is_elite else "normal"
     pool.add(kind, original.battle.encounter_id, blob, handle)
-    g = rollout.Game(3, 10, pool=pool, practice=True)
+    # old Zero-Search weights: this test checks that a lost practice fight is scored as a death (< 0)
+    g = rollout.Game(3, 10, reward_weights=_OLD_REWARD, pool=pool, practice=True)
     assert g.mode == "practice"
     rng = random.Random(4); step = g.next_decision(); seen = 0
     for _ in range(4000):
@@ -236,7 +250,8 @@ def test_evaluation_is_fixed_and_counts_every_seed(tmp_path):
 def test_practice_start_failure_falls_back_to_full_game():
     pool = rollout.PracticePool(1)
     pool.add("normal", 1, b"not a snapshot", (0, 0))
-    g = rollout.Game(3, 10, pool=pool, practice=True)
+    # old Zero-Search weights: this test checks that a lost practice fight is scored as a death (< 0)
+    g = rollout.Game(3, 10, reward_weights=_OLD_REWARD, pool=pool, practice=True)
     assert g.mode == "full" and g.next_decision().obs is not None
 
 
@@ -438,12 +453,17 @@ def test_size_and_machine_presets():
     from spire_rl import ppo
     a = ppo.parse(["--run", "x", "--size", "small", "--machine", "5090"])
     assert (a.dim, a.ctx_layers, a.combat_layers, a.heads, a.lr) == (384, 6, 6, 6, 6e-5)
-    assert (a.workers, a.games, a.micro, a.micro_tokens) == (6, 16, 128, 16000)
+    assert (a.workers, a.games, a.micro, a.micro_tokens) == (6, 16, 256, 32000)
     m = ppo.parse(["--run", "x", "--size", "medium", "--machine", "5090"])
     assert (m.dim, m.ctx_layers, m.combat_layers, m.heads, m.lr) == (512, 8, 8, 8, 4.5e-5)
-    assert (m.ent_start, m.ent_end, m.ent_updates) == (0.006, 0.001, 1500)
+    assert (m.ent_start, m.ent_end, m.ent_samples) == (0.006, 0.001, 1500 * 65536)
+    # DEVLOG 77: smaller, more frequent updates; schedules count samples, so they keep their old length.
+    assert (m.samples, m.minibatch, m.epochs) == (16384, 2048, 2)
+    assert m.ema_samples == 50 * 65536
+    old = ppo.parse(["--run", "x", "--samples", "65536", "--ent-updates", "1500", "--ema-updates", "50"])
+    assert (old.ent_samples, old.ema_samples) == (1500 * 65536, 50 * 65536)
     l4 = ppo.parse(["--run", "x", "--size", "medium", "--machine", "l4"])
-    assert (l4.games, l4.micro, l4.micro_tokens) == (16, 128, 16000) and 1 <= l4.workers <= 12
+    assert (l4.games, l4.micro, l4.micro_tokens) == (16, 256, 32000) and 1 <= l4.workers <= 12
     # Regression check: default "--device cuda" has index=None, which must resolve to an integer index (cuda:0)
     import torch
     d = torch.device("cuda")
@@ -461,7 +481,7 @@ def test_size_and_machine_presets():
 def test_game_boundary_forced_steps_never_corrupt_previous_game(monkeypatch):
     """When an episode ends, auto-starting the next episode may advance through 1-candidate forced steps
     (or even fail immediately). Those steps must never overwrite the finished episode's info or reward."""
-    g = rollout.Game(101, 10)
+    g = rollout.Game(101, 10, reward_weights=_OLD_REWARD)   # checks the -0.1 death is booked once
     step = g.next_decision()
     assert step.obs is not None
     first_seed = g.seed
@@ -560,7 +580,8 @@ def test_popart_value_norm_preserves_real_predictions(tmp_path):
 
 
 def test_ema_updates_by_step_not_wall_clock(tmp_path):
-    """EMA lives on CPU, overwrites random init at update=1, and smooths by update count afterward."""
+    """EMA lives on CPU, overwrites random init at update=1, and smooths by samples afterward
+    (--ema-updates 10 converts to 10 x --samples, so each default-sized batch decays by exp(-0.1))."""
     import torch
     from spire_rl import ppo
     args = ppo.parse(["--run", str(tmp_path / "ema"), "--dim", "32", "--ctx-layers", "1",

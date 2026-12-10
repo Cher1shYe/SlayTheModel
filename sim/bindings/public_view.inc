@@ -312,7 +312,7 @@ static py::dict public_event_options(const RunContext &rc) {
         opts["THIS_OR_THAT.pages.INITIAL.options.PLAIN"] = d;
     } else if (event == "WHISPERING_HOLLOW" && rc.eventPage == 0) {
         py::dict d;
-        d["goldDelta"] = rc.eventData[0];
+        d["goldDelta"] = -rc.eventData[0];  // 付金币换两瓶药水（原生 Gold() 为 LoseGold；DEVLOG 83 修正符号）
         opts["WHISPERING_HOLLOW.pages.INITIAL.options.GOLD"] = d;
     } else if (event == "TABLET_OF_TRUTH" && rc.eventPage == 1 && rc.eventData[0] == 4) {
         py::dict d;

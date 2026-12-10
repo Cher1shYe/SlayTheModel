@@ -1,0 +1,444 @@
+{
+  "schema_version": 1,
+  "date": "2026-11-30",
+  "timezone": "America/Los_Angeles",
+  "title": "原生无界面宿主 Fast / Instant 首轮测速",
+  "game": {
+    "version": "v0.111.0",
+    "commit": "41cef1ea",
+    "dll_sha256": "9cb4f1ad8c9f284aa8fec3122ffd6d780bbf543d875c817abdd12ff63fbf12b4",
+    "seed": "PARITY0001",
+    "canonical_seed": "PAR1TY0001",
+    "character": "IRONCLAD",
+    "ascension": 10
+  },
+  "runtime_provenance": {
+    "current_compiled_host_path": "parity/stage/HeadlessHost.app/Contents/Resources/data_HeadlessHost_macos_arm64/HeadlessHost.dll",
+    "current_compiled_host_sha256": "ed801b185ea038a5e426b85efb5de27776c4bb6d1ceafabcbc8fd2294bd67e75",
+    "matches_current_build_output": true,
+    "current_host_source_sha256": {
+      "parity/host-src/HeadlessHttpServer.cs": "50c779f9a4cf2d04da668b1134e2475003a437fa5bae0274ae401f3f15f40795",
+      "parity/host-src/HeadlessMessages.cs": "ea137d29eb5fe8fd79f4a99c8300b1640a06a05a0d0b6ff14d0be1e79119c4af",
+      "parity/host-src/Host.cs": "13950fa318229ffc4ae5e949a3b9f72fe3e950040e2f215ebef4ae219de640a6",
+      "parity/host-src/NativeBootstrap.cs": "8f843795aaf6badc31c1d657e6198d78c9af20c7bf0af0280635c05677ccd20f",
+      "parity/host-src/NativeCardGridReplayOrder.cs": "7246ae3b6010c87d83d3b1170d84c473aec5f3dfbba975787294bfd5e5c72988",
+      "parity/host-src/NativeGameBridge.cs": "1ac6ae62c5cc9aa55563f292939ccb95dd5d63a7343a769fc353c592c84526ca",
+      "parity/host-src/NativeGameProjection.cs": "bc7b144325ca86b9d0d83d0c2c2903e244fd2bc31b08eaa99274afa3b6785367",
+      "parity/host-src/NativeGameScreens.cs": "171852d869ee41fbf92f51e3387c07b01a9be51c3cb0f75fe65091ac5b17513b",
+      "parity/host-src/NativeHostConfig.cs": "f9c16cc05c5829f6d80ec213315bec758644e0168f37c4a7215716feb407704b",
+      "parity/host-src/NativeMonsterNumbersExport.cs": "3a7c84dea7cb12f2e1361f858c40fa59767c6fde235140a5bd6b6806d574bf8e",
+      "parity/host-src/NativePublicHistory.cs": "566472f4c6f4b6fa278c35d898eb0615352241f31044e197e92df2f8fd2583a1",
+      "parity/host-src/NativePublicObservation.cs": "fee32425adda5e0789f1b1bff598770781196a45211835f94e00756a3909278d",
+      "parity/host-src/NativeRegistryExport.cs": "eacb3131a42e9bcc9040b1a37bd1c4524617429d4ad89148156d433152aaefdd",
+      "parity/host-src/NativeSmokeScenario.cs": "c221e9fd46d3e40fa8c9348cfd32419f49de6cee04ba94066943ced9e2f9f54d",
+      "parity/host-src/NativeSpecialScreens.cs": "6f823c6d5210214459c564c224fcb947ae81b330a5d7d76b14b4f0e08f6805f2",
+      "parity/host-src/NativeView.cs": "05f408365b4c6dfd13397b6d4ac1fd28fc21cbfda2ce894e0a26e27f4bfb806c",
+      "parity/host-src/Sts2.HeadlessHost.csproj": "063cea3efc3f23b55f658b8db1c52d3429f76bca3aba0aef3bd5c7985f1a4a29",
+      "parity/host-src/project.godot": "85cc3c3dc3e4005cd6e3e14e328f094b05ab5e297a2a852751ecb3fdab8bb686",
+      "parity/host-src/Host.tscn": "f80d4efec6dc86bbe051c0fa15c0954e97f8f92429c43f4afaa32542dd0ae519"
+    },
+    "note": "宿主 DLL 与源码哈希在本次汇总时读取；两组仅使用 final 报告，不混入旧版本或失败运行。"
+  },
+  "hardware": {
+    "cpu": "Apple M1",
+    "architecture": "arm64",
+    "logical_processor_count": 8,
+    "physical_memory_log": "16.0GB",
+    "source": "两组原生启动日志；available 为 Fast 0.7GB、Instant 0.8GB，属于当时的波动快照。"
+  },
+  "cross_mode_verification": {
+    "actions": 31,
+    "decisions": 32,
+    "mismatches": 0,
+    "matched": true,
+    "compared_fields": [
+      "native_projection.screen",
+      "native_projection.public_state",
+      "complete set of native_projection.actions[].key"
+    ],
+    "ignored_transport_fields": [
+      "revision",
+      "action handles / process-local IDs"
+    ],
+    "duplicate_action_keys": 0,
+    "same_explicit_action_sequence": true,
+    "actions_sha256": "388815c0136c9357bff79dda4e9989ca20260fc1632c1851950309846934af18",
+    "decision_screen_counts": {
+      "card_reward": 2,
+      "combat": 21,
+      "map": 2,
+      "neow": 2,
+      "rewards": 5
+    },
+    "coverage": "Neow → 地图 → 首战 → 金币/药水/卡牌奖励（包括跳过后重开）→ 回地图；公开状态子集与完整语义合法动作集合。",
+    "not_covered": [
+      "full card modifiers, enchantments and afflictions",
+      "player/enemy powers and structured intent effects",
+      "relic counters and activation state",
+      "draw/discard/exhaust card instances beyond public pile counts",
+      "complete reward/shop/event descriptions and selector constraints (see public_obs)",
+      "完整新版网络观察张量",
+      "其他种子、其他战斗和整局规则一致性"
+    ]
+  },
+  "timing_definitions": {
+    "native_roundtrip_s": "POST /api/action to changed, twice-identical ready state; includes HTTP, host capture, cooldown and polling; excludes comparison, Python encoding and report writes",
+    "sim_step_s": "simulator step only; no observation, comparison or report writes",
+    "sim_observation_s": "simulator public-state export plus shared model encoder at each decision; not included in sim_step_s",
+    "comparison_s": "supported public-state subset and complete semantic legal-action set comparison; excluded from action latency",
+    "new_run_s": "optional POST /api/new to first stable ready; separate from action latency and excludes process startup",
+    "host_capture_delta": "host cumulative capture statistics between health snapshots; includes new-run and captures during waiting, comparison and report writes; not per-action latency or a disjoint component of native_roundtrip"
+  },
+  "runs": {
+    "fast": {
+      "raw_report_dir": "parity/stage/benchmarks/fast-final/20261201T034429Z-0a03d9",
+      "summary_sha256": "33f29312f1001262b0675c220b9e5622441c810b310a6a4bf59c47b3d266f0ca",
+      "comparison_inventory_sha256": "89a49c064bd68479390f899237d01a9f05125a6fdc09917549a2ea00d8adc24b",
+      "native_log": "parity/stage/bench-hosts/fast-final/godot.log",
+      "native_log_sha256": "6ee61f5312114d3d3cf058fdacd63cfffb99fa4b960eb19a235e96618a47fbc3",
+      "samples": 1,
+      "complete": true,
+      "actions": 31,
+      "aligned_decisions": 32,
+      "poll_interval_s": 0.15,
+      "stable_reads": 2,
+      "startup_ms": 5317.3383,
+      "new_run_s": 21.053450000006706,
+      "wall_s": 67.69361041701632,
+      "latencies": {
+        "native_roundtrip": {
+          "count": 31,
+          "total_s": 45.216562667046674,
+          "mean_ms": 1458.598795711183,
+          "p50_ms": 860.5210419627838,
+          "p95_ms": 4588.824208010919,
+          "max_ms": 5534.1010830015875
+        },
+        "sim_step": {
+          "count": 31,
+          "total_s": 0.006582166068255901,
+          "mean_ms": 0.21232793768567423,
+          "p50_ms": 0.042208004742860794,
+          "p95_ms": 1.0933330049738288,
+          "max_ms": 2.7155420393683016
+        },
+        "sim_observation": {
+          "count": 32,
+          "total_s": 0.25535316701279953,
+          "mean_ms": 7.979786469149985,
+          "p50_ms": 4.718812502687797,
+          "p95_ms": 24.264060228597366,
+          "max_ms": 65.5068340129219
+        },
+        "comparison": {
+          "count": 32,
+          "total_s": 0.06441979308146983,
+          "mean_ms": 2.0131185337959323,
+          "p50_ms": 1.5024589956738055,
+          "p95_ms": 5.434934026561676,
+          "max_ms": 12.061082990840077
+        }
+      },
+      "native_host_actions_per_s": 0.6855894869379899,
+      "host_capture_delta": {
+        "available": true,
+        "captureCount": 412,
+        "captureElapsedMs": 21131.766119,
+        "meanCaptureMs": 51.29069446359223
+      },
+      "working_set_start_bytes": 73154560,
+      "working_set_end_bytes": 234012672,
+      "startup_system_memory_log": {
+        "physical": "16.0GB",
+        "free": "129.6MB",
+        "available": "0.7GB"
+      },
+      "native_roundtrip_by_action_kind": {
+        "end_turn": {
+          "count": 5,
+          "total_s": 20.86860216606874,
+          "mean_ms": 4173.720433213748
+        },
+        "leave_rewards": {
+          "count": 1,
+          "total_s": 0.4215834999922663,
+          "mean_ms": 421.5834999922663
+        },
+        "move": {
+          "count": 1,
+          "total_s": 3.8701201250078157,
+          "mean_ms": 3870.1201250078157
+        },
+        "neow_proceed": {
+          "count": 1,
+          "total_s": 0.44642195804044604,
+          "mean_ms": 446.42195804044604
+        },
+        "neow_relic": {
+          "count": 1,
+          "total_s": 0.3721497500082478,
+          "mean_ms": 372.1497500082478
+        },
+        "open_card_reward": {
+          "count": 2,
+          "total_s": 1.518028000020422,
+          "mean_ms": 759.014000010211
+        },
+        "play": {
+          "count": 16,
+          "total_s": 15.67212991695851,
+          "mean_ms": 979.5081198099069
+        },
+        "skip_card": {
+          "count": 1,
+          "total_s": 0.41774237499339506,
+          "mean_ms": 417.74237499339506
+        },
+        "take_card": {
+          "count": 1,
+          "total_s": 0.43894124997314066,
+          "mean_ms": 438.94124997314066
+        },
+        "take_gold": {
+          "count": 1,
+          "total_s": 0.5836025419994257,
+          "mean_ms": 583.6025419994257
+        },
+        "take_potion": {
+          "count": 1,
+          "total_s": 0.6072410839842632,
+          "mean_ms": 607.2410839842632
+        }
+      },
+      "final_state": {
+        "screen": "map",
+        "hp": 51,
+        "max_hp": 80,
+        "gold": 258,
+        "act": 1,
+        "act_floor": 2,
+        "total_floor": 2,
+        "act_type": "UNDERDOCKS",
+        "deck_count": 12,
+        "deck_counts": [
+          {
+            "model": "ASCENDERS_BANE",
+            "upgrade": 0,
+            "count": 1
+          },
+          {
+            "model": "BASH",
+            "upgrade": 0,
+            "count": 1
+          },
+          {
+            "model": "DEFEND_IRONCLAD",
+            "upgrade": 0,
+            "count": 4
+          },
+          {
+            "model": "STRIKE_IRONCLAD",
+            "upgrade": 0,
+            "count": 5
+          },
+          {
+            "model": "THUNDERCLAP",
+            "upgrade": 0,
+            "count": 1
+          }
+        ],
+        "relics": [
+          "BURNING_BLOOD",
+          "GOLDEN_PEARL"
+        ],
+        "potions": [
+          "POTION.ASHWATER"
+        ],
+        "public_state_sha256": "b7b619ea679ff4ade76f362d7182b19c0e6b547c0d13ce6af3e38775022a3cbd"
+      }
+    },
+    "instant": {
+      "raw_report_dir": "parity/stage/benchmarks/instant-final/20261201T034012Z-1cd147",
+      "summary_sha256": "807d951aee87368339e4db065d69d66c00b167fd607934c3cbaed7c0688ca7d9",
+      "comparison_inventory_sha256": "d956b8ef9a2c235601ce0c3307d232e54a5d85810332c53f475338c28a18bd75",
+      "native_log": "parity/stage/bench-hosts/instant-final/godot.log",
+      "native_log_sha256": "8ffeefba0287435063aa76e7f5dd816c2a68c670f8db1f52ef350b0ade523105",
+      "samples": 1,
+      "complete": true,
+      "actions": 31,
+      "aligned_decisions": 32,
+      "poll_interval_s": 0.15,
+      "stable_reads": 2,
+      "startup_ms": 17430.1327,
+      "new_run_s": 10.80983229103731,
+      "wall_s": 41.43391762499232,
+      "latencies": {
+        "native_roundtrip": {
+          "count": 31,
+          "total_s": 29.72273529326776,
+          "mean_ms": 958.7979126860567,
+          "p50_ms": 527.1630000206642,
+          "p95_ms": 2522.099541994976,
+          "max_ms": 4551.424833014607
+        },
+        "sim_step": {
+          "count": 31,
+          "total_s": 0.007410541991703212,
+          "mean_ms": 0.23904974166784557,
+          "p50_ms": 0.041458988562226295,
+          "p95_ms": 1.1376250186003745,
+          "max_ms": 3.265957988332957
+        },
+        "sim_observation": {
+          "count": 32,
+          "total_s": 0.1685692520113662,
+          "mean_ms": 5.267789125355193,
+          "p50_ms": 3.9486250025220215,
+          "p95_ms": 13.22486075223423,
+          "max_ms": 31.779666955117136
+        },
+        "comparison": {
+          "count": 32,
+          "total_s": 0.050080996996257454,
+          "mean_ms": 1.5650311561330454,
+          "p50_ms": 1.0183539998251945,
+          "p95_ms": 3.6770983831956974,
+          "max_ms": 7.695000036619604
+        }
+      },
+      "native_host_actions_per_s": 1.0429726501995777,
+      "host_capture_delta": {
+        "available": true,
+        "captureCount": 277,
+        "captureElapsedMs": 15590.256619,
+        "meanCaptureMs": 56.2825148700361
+      },
+      "working_set_start_bytes": 139182080,
+      "working_set_end_bytes": 275628032,
+      "startup_system_memory_log": {
+        "physical": "16.0GB",
+        "free": "114.3MB",
+        "available": "0.8GB"
+      },
+      "native_roundtrip_by_action_kind": {
+        "end_turn": {
+          "count": 5,
+          "total_s": 12.874219667050056,
+          "mean_ms": 2574.8439334100112
+        },
+        "leave_rewards": {
+          "count": 1,
+          "total_s": 0.4074797080247663,
+          "mean_ms": 407.4797080247663
+        },
+        "move": {
+          "count": 1,
+          "total_s": 1.9919975419761613,
+          "mean_ms": 1991.9975419761613
+        },
+        "neow_proceed": {
+          "count": 1,
+          "total_s": 0.48637237498769537,
+          "mean_ms": 486.37237498769537
+        },
+        "neow_relic": {
+          "count": 1,
+          "total_s": 0.49749450001399964,
+          "mean_ms": 497.49450001399964
+        },
+        "open_card_reward": {
+          "count": 2,
+          "total_s": 0.9446079169283621,
+          "mean_ms": 472.30395846418105
+        },
+        "play": {
+          "count": 16,
+          "total_s": 10.670870918140281,
+          "mean_ms": 666.9294323837676
+        },
+        "skip_card": {
+          "count": 1,
+          "total_s": 0.5208280000369996,
+          "mean_ms": 520.8280000369996
+        },
+        "take_card": {
+          "count": 1,
+          "total_s": 0.4601942080189474,
+          "mean_ms": 460.1942080189474
+        },
+        "take_gold": {
+          "count": 1,
+          "total_s": 0.43256075005047023,
+          "mean_ms": 432.56075005047023
+        },
+        "take_potion": {
+          "count": 1,
+          "total_s": 0.43610970804002136,
+          "mean_ms": 436.10970804002136
+        }
+      },
+      "final_state": {
+        "screen": "map",
+        "hp": 51,
+        "max_hp": 80,
+        "gold": 258,
+        "act": 1,
+        "act_floor": 2,
+        "total_floor": 2,
+        "act_type": "UNDERDOCKS",
+        "deck_count": 12,
+        "deck_counts": [
+          {
+            "model": "ASCENDERS_BANE",
+            "upgrade": 0,
+            "count": 1
+          },
+          {
+            "model": "BASH",
+            "upgrade": 0,
+            "count": 1
+          },
+          {
+            "model": "DEFEND_IRONCLAD",
+            "upgrade": 0,
+            "count": 4
+          },
+          {
+            "model": "STRIKE_IRONCLAD",
+            "upgrade": 0,
+            "count": 5
+          },
+          {
+            "model": "THUNDERCLAP",
+            "upgrade": 0,
+            "count": 1
+          }
+        ],
+        "relics": [
+          "BURNING_BLOOD",
+          "GOLDEN_PEARL"
+        ],
+        "potions": [
+          "POTION.ASHWATER"
+        ],
+        "public_state_sha256": "b7b619ea679ff4ade76f362d7182b19c0e6b547c0d13ce6af3e38775022a3cbd"
+      }
+    }
+  },
+  "descriptive_comparison": {
+    "metric": "31 次 native_roundtrip_s 之和，不含开进程、新局或 Python 对照开销",
+    "instant_divided_by_fast_time": 0.6573417690356493,
+    "elapsed_time_reduction_percent": 34.265823096435064,
+    "fast_divided_by_instant_time": 1.5212786515408052,
+    "interpretation": "每种模式仅一个样本，系统负载和内存压力未控制；这是本次轨迹的描述性比较，不是稳定性能或训练吞吐结论。"
+  },
+  "limitations": [
+    "native_roundtrip 包含原生动画、宿主观察导出、HTTP、120ms 输入冷却与150ms轮询；不是纯 DLL 规则结算耗时。",
+    "host_capture_delta 是整个健康快照区间的累计采集统计，包含新局及等待、核对、写报告期间；不是 native_roundtrip 可直接相减的独立部分。",
+    "模拟器 step 与公开观察编码单独计时，和原生宿主端到端 roundtrip 口径不同，不能据此直接声称规则执行慢若干倍。",
+    "每种模式仅一个已通过样本，没有控制背景负载、调度和可用内存；未给置信区间或稳定加速倍数。",
+    "Apple M1 16GB 本机 available 仅约0.7–0.8GB且波动，不能外推24GB笔记本5090的速度或并行容量。",
+    "未测 GPU 推理、PPO 更新、多进程并发、整局重置、练习战读档或完整训练吞吐；未完成训练环境替换。",
+    "原始报告与日志位于 git 忽略的 parity/stage，JSON汇总保存相对路径和校验哈希。"
+  ]
+}

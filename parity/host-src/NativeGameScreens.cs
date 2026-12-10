@@ -333,7 +333,7 @@ public sealed partial class NativeGameBridge
         if (entry == "THIS_OR_THAT" && optKey.EndsWith(".PLAIN", StringComparison.Ordinal))
             return new { goldDelta = model.DynamicVars.Gold.IntValue, hpDelta = -model.DynamicVars.HpLoss.IntValue };
         if (entry == "WHISPERING_HOLLOW" && optKey.EndsWith(".GOLD", StringComparison.Ordinal))
-            return new { goldDelta = model.DynamicVars.Gold.IntValue };
+            return new { goldDelta = -model.DynamicVars.Gold.IntValue };   // Gold() pays: LoseGold (DEVLOG 83)
         if (entry == "TABLET_OF_TRUTH" && optKey == "TABLET_OF_TRUTH.pages.DECIPHER_4.options.DECIPHER")
             return new { maxHpDelta = -model.DynamicVars["DecipherMaxHpLoss"].IntValue };
         return null;
