@@ -16,7 +16,7 @@ run nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv
 
 step "2. new equivalence tests (must all pass before anything else)"
 run python -m pytest -q -p no:cacheprovider train/tests/test_collate_packed.py train/tests/test_overlap.py \
-    train/tests/test_reachable_map.py train/tests/test_effect_encoding.py train/tests/test_grpo.py -s
+    train/tests/test_reachable_map.py train/tests/test_effect_encoding.py train/tests/test_grpo.py train/tests/test_outcome.py -s
 
 step "3. full Python test suite"
 run python -m pytest -q -p no:cacheprovider train/tests

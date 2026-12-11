@@ -6,10 +6,10 @@
 
 整局 PPO 负责学通关，分叉 GRPO 负责比较同一局面的不同选项，两者共用一个网络：
 1. 整局：ppo.Trainer 的采样、两层 GAE、PPO 损失全部不变。奖励只剩通关 1（rewards.py），默认
-   ``--gamma-floor 1``，所以 V 估计当前策略从这里通关的概率。
+   ``--gamma-floor 1``。DEVLOG 87 起奖励含过幕、每层、遗物与战斗掉血，V 是不打折的期望回报（不再只是通关概率）。
 2. 分叉（fork_rollout.py）：每轮整局采样结束后，用同一份采样网络把本轮挑出的分叉点各复制
    M × 允许动作数 份，首步各执行一个动作，续玩到本段终点；记阶段结果 C（撑到终点 1、死 0）和
-   长期评分 Y（终点局面的 V；第三幕后段 = 是否通关）。
+   长期评分 Y（终点局面的通关概率，DEVLOG 88 起取 outcome 头；第三幕后段 = 是否通关）。
 3. 优势：每个动作 M 次取均值得 s_C、s_Y；各自用旧策略概率 p 加权求均值 b、标准差 σ，A = (s − b) / σ，
    σ 为 0（同分）时这一路优势为 0。缺分支（超时、异常）的组整组不用，不按死亡算。
 4. 损失：每个分叉点 L_s = −Σ_a p_a · min(r_a A_a, clip(r_a) A_a)，r_a = π_new(a) / p_a；
@@ -54,7 +54,7 @@ def parse(argv=None):
     if fork_args.fork_m < 1 or fork_args.fork_roots < 0 or fork_args.fork_slots < 1 or fork_args.fork_beta < 0:
         raise SystemExit("--fork-m and --fork-slots must be >= 1, --fork-roots and --fork-beta >= 0")
     if not any(x == "--gamma-floor" or x.startswith("--gamma-floor=") for x in rest):
-        rest += ["--gamma-floor", "1"]          # 方案：V 是不打折的通关概率
+        rest += ["--gamma-floor", "1"]          # 方案：V 不打折（DEVLOG 87 起含过幕、每层、遗物与掉血）
     args = ppo.parse(rest)
     if args.credit != "two-level":
         raise SystemExit("grpo uses --credit two-level (the plan's PPO setting)")
@@ -168,12 +168,14 @@ class GRPOTrainer(ppo.Trainer):
                 pending[w], done[w] = pend, dn
                 results += [(w, x) for x in res]
             decisions += len(active)
-        # 终点局面的 V（本轮采样网络 + 它的价值归一化快照，已还原成真实尺度）作为 Y
+        # DEVLOG 88：终点局面的通关概率（本轮采样网络的 outcome 头）作为 Y，回到方案"Y = 通关概率"的本意
+        # （DEVLOG 87 起 V 含过幕、层数等奖励，不再是通关概率）
         boots = [(k, x["boot"]) for k, (_, x) in enumerate(results) if x["boot"] is not None]
         y = {}
         if boots:
-            _, _, v = self.policy([b for _, b in boots], [np.ones(len(b["cand_type"]), bool) for _, b in boots])
-            y = {k: float(val) for (k, _), val in zip(boots, v)}
+            _, _, _, q = self.policy([b for _, b in boots], [np.ones(len(b["cand_type"]), bool) for _, b in boots],
+                                     outcome=True)
+            y = {k: float(p_win) for (k, _), p_win in zip(boots, q[:, 2])}
         groups = {}
         missing = Counter()
         for k, (w, x) in enumerate(results):
@@ -188,11 +190,15 @@ class GRPOTrainer(ppo.Trainer):
         fork = {"obs": [], "allowed": [], "p": [], "adv_c": [], "adv_y": [], "w": [], "stage": []}
         st = {s: {"offered": int(seen[i]), "roots": 0, "valid": 0, "C": [], "Y": [], "same_C": 0, "same_Y": 0}
               for i, s in enumerate(STAGE_NAMES)}
+        by_screen = {}                      # DEVLOG 88：每种界面的分叉点数、有效组数、同分组数
+        rest = {}                           # 篝火：每个选项（rest:HEAL / rest:SMITH ...）在各分叉点的过段率
         for key, pr in zip(keys, probs):
             r = roots[key]
             stage = r["stage"]
             s = st[STAGE_NAMES[stage]]
             s["roots"] += 1
+            scr = by_screen.setdefault(r.get("screen") or "?", {"roots": 0, "valid": 0, "same_C": 0})
+            scr["roots"] += 1
             acts = np.flatnonzero(r["allowed"])
             g = groups.get(key, {})
             if any(len(g.get(int(act), [])) != a.fork_m or not all(ok for ok, *_ in g[int(act)]) for act in acts):
@@ -203,6 +209,10 @@ class GRPOTrainer(ppo.Trainer):
             ac, ay = fork_advantage(c, pa), fork_advantage(yy, pa)
             s["valid"] += 1; s["C"].append(float((pa * c).sum())); s["Y"].append(float((pa * yy).sum()))
             s["same_C"] += int(not ac.any()); s["same_Y"] += int(not ay.any())
+            scr["valid"] += 1; scr["same_C"] += int(not ac.any())
+            if r.get("screen") == "rest":
+                for act, ci in zip(acts, c):
+                    rest.setdefault(r["labels"][int(act)] if r.get("labels") else str(int(act)), []).append(float(ci))
             full_c = np.zeros(len(r["allowed"]), np.float32); full_c[acts] = ac
             full_y = np.zeros(len(r["allowed"]), np.float32); full_y[acts] = ay
             full_p = np.zeros(len(r["allowed"]), np.float32); full_p[acts] = pa
@@ -213,7 +223,8 @@ class GRPOTrainer(ppo.Trainer):
         for s in st.values():
             s["C"] = float(np.mean(s["C"])) if s["C"] else None
             s["Y"] = float(np.mean(s["Y"])) if s["Y"] else None
-        stats = {"alpha": self.alpha, "beta": a.fork_beta, "m": a.fork_m, "stages": st,
+        stats = {"alpha": self.alpha, "beta": a.fork_beta, "m": a.fork_m, "stages": st, "screens": by_screen,
+                 "rest": {k: {"roots": len(v), "C": float(np.mean(v))} for k, v in sorted(rest.items())},
                  "branches": len(results), "branch_decisions": decisions, "missing": dict(missing),
                  "valid_groups": len(fork["w"]), "roots": len(keys)}
         return (fork if len(fork["w"]) else None), stats

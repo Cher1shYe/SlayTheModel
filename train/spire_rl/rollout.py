@@ -70,6 +70,17 @@ class Step:
     hidden: np.ndarray | None = None  # training-only value input (never given to the policy)
     floor: int = 0          # floor of the decision in ``obs`` (time unit of the discount, DEVLOG 52)
     fight: int = 0          # combats entered so far in this game: tells consecutive fights apart
+    acts: int = 0           # DEVLOG 88: act 1 / act 2 bosses beaten when ``obs`` was taken (outcome heads)
+    stage: int = 0          # DEVLOG 88: stage of ``obs`` (stage_of), for evaluation
+
+
+def stage_of(act: int, bosses: int) -> int:
+    """局面所属的段（DEVLOG 85）：幕号 0/1 各一段；第三幕按是否已击败第三幕第一个 Boss（累计 Boss 胜场 >= 3）分两段。"""
+    if act <= 0:
+        return 0
+    if act == 1:
+        return 1
+    return 2 if bosses < 3 else 3
 
 
 class PracticePool:
@@ -164,14 +175,14 @@ class Game:
         from .sim import sim
         from . import rewards
         self.driver.reset()
-        self.elites = self.bosses = 0
+        self.elites = self.bosses = self.acts = self.fight_hp = 0
         self.ret = 0.0
         self.parts = {}
         self.mode, self.fight_kind, self.fight_act, self.encounter, self._fight = "full", None, None, None, None
         self.room = None                # kind of the combat in progress (kept when the game is lost in it)
         self.fought = {"normal": 0, "elite": 0, "boss": 0}
         if self.practice and self._start_practice():
-            self.prog = rewards.progress(self.rc, 0, 0)
+            self.prog = rewards.progress(self.rc, 0, 0, 0, self.fight_hp)
             return
         if self.seed_queue is not None:
             if not self.seed_queue:
@@ -200,8 +211,10 @@ class Game:
         except Exception:
             return False
         self.rc, self.seed = rc, rc.seed
+        self.acts = min(max(int(rc.act), 0), 2)     # acts already cleared before this fight (outcome labels)
         self.mode, self.fight_kind, self.fight_act, self.encounter = "practice", kind, act_idx, encounter
         self._fight = (encounter, int(rc.hp))
+        self.fight_hp = int(rc.hp)
         self.room = kind
         self.fought[kind] += 1
         return True
@@ -219,6 +232,7 @@ class Game:
         rc = self.rc
         in_combat = rc.screen == sim.RunScreen.COMBAT
         elite, boss = in_combat and rc.combat_is_elite, in_combat and rc.combat_is_boss
+        act0 = int(rc.act)
         before = rc.snapshot() if self.pool is not None and self.mode == "full" and not in_combat else None
         self.driver.chose(index)
         handle = p.candidate_handle(state, index)
@@ -231,6 +245,7 @@ class Game:
             kind = "boss" if rc.combat_is_boss else "elite" if rc.combat_is_elite else "normal"
             self.room = kind
             self.fight_act = act_idx
+            self.fight_hp = int(rc.hp)
             self.fought[kind] += 1
             if self.pool is not None:
                 if before is not None:
@@ -242,8 +257,9 @@ class Game:
         if in_combat and rc.screen != sim.RunScreen.COMBAT and rc.hp > 0:
             self.elites += bool(elite)
             self.bosses += bool(boss)
+            self.acts += bool(boss and act0 < 2)       # act 1 / act 2 boss beaten (act 3 ends with the win)
             self.room = None
-        return self._score(rewards.progress(rc, self.elites, self.bosses))
+        return self._score(rewards.progress(rc, self.elites, self.bosses, self.acts, self.fight_hp))
 
     def _score(self, new):
         r, parts = self.reward(self.prog, new)
@@ -254,15 +270,15 @@ class Game:
         return r
 
     def _finish(self, reason):
-        from .rewards import Progress
+        import dataclasses
         r = 0.0
         self._close_fight(True)     # still open only when the game was lost by a guard or an error
         if reason in ("stall", "cap", "error"):        # lost: scored as a death
             x = self.prog
-            r = self._score(Progress(x.floor, x.hp, x.max_hp, x.elites, x.bosses, True, False))
+            r = self._score(dataclasses.replace(x, over=True, won=False))
         info = {"return": self.ret, "floor": self.prog.floor, "act": int(self.rc.act), "won": self.prog.won,
                 "reason": reason, "decisions": self.driver.decisions, "elites": self.elites,
-                "bosses": self.bosses, "parts": self.parts, "mode": self.mode, "fight": self.fight_kind,
+                "bosses": self.bosses, "acts": self.acts, "parts": self.parts, "mode": self.mode, "fight": self.fight_kind,
                 "fight_act": self.fight_act, "encounter": self.encounter, "seed": self.seed,
                 "fought": dict(self.fought),
                 "death_room": None if reason in ("won", "practice_win") else (self.room or "noncombat")}
@@ -331,7 +347,8 @@ class Game:
                 self._state = state
                 return Step(pack(d.obs), d.allowed, final_reward if done else reward, done, final_info, final_boot,
                             self._hidden() if self.want_hidden else None,
-                            int(self.rc.floor), sum(self.fought.values()))
+                            int(self.rc.floor), sum(self.fought.values()), self.acts,
+                            stage_of(int(self.rc.act), self.bosses))
             except Exception as exc:  # 单局异常记入日志并换新局，不中断长程训练
                 self.errors += 1
                 r, info = self._finish("error")
@@ -348,7 +365,8 @@ class Game:
             r, info = self._finish("error")
             info["error"] = "".join(traceback.format_exception_only(type(exc), exc)).strip()[:400]
             step = self.next_decision()     # 取新局的首个观察，不混入新局开场步的 reward 或 boot
-            return Step(step.obs, step.allowed, r, True, info, None, step.hidden, step.floor, step.fight)
+            return Step(step.obs, step.allowed, r, True, info, None, step.hidden, step.floor, step.fight,
+                        step.acts, step.stage)
         return self.next_decision(r)
 
 

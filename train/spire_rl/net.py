@@ -425,7 +425,9 @@ class UnifiedNet(nn.Module):
     def forward(self, b: UBatch, ctx: tuple[torch.Tensor, torch.Tensor] | None = None,
                 need_aux: bool = True) -> dict:
         """前向传播：局外编码 -> 战斗解码（自注意 + 交叉注意局外）-> 汇总成局面向量 s -> 候选动作打分与价值估计。
-        ``need_aux=False`` 时跳过 PPO 训练和评估完全不用的 q_head / aux_head 辅助头，节省算力。"""
+        ``need_aux=False`` 时跳过 aux_head 辅助头，节省算力。
+        DEVLOG 88：``outcome`` 总是输出：q_head 的三个对数几率 = 过第一幕、过第二幕、通关的概率（sigmoid 后）。
+        它和奖励无关，按每局实际结果训练（ppo.outcome_targets）。"""
         if ctx is not None and self.cfg.observation_schema != "legacy":
             raise ValueError("public context includes live visible relic/selection state; recompute it for each decision")
         eff_table = self.effects.table() if self.effects is not None else None
@@ -463,9 +465,10 @@ class UnifiedNet(nn.Module):
             h = b.hidden if b.hidden is not None else torch.zeros(s.shape[0], self.hidden_cards, dtype=torch.long, device=s.device)
             e = self.hidden_emb(h).flatten(1).to(dtype=s.dtype)
             value = value + self._fp32(self.hidden_value, torch.cat([s, e], -1))[..., 0]
-        out = {"logp": logp, "value": value}
+        outcome = self._fp32(self.q_head, s)
+        out = {"logp": logp, "value": value, "outcome": outcome}
         if need_aux:
-            out["q_logit"] = self._fp32(self.q_head, s)
+            out["q_logit"] = outcome
             out["aux"] = self._fp32(self.aux_head, s)
         return out
 

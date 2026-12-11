@@ -34,6 +34,7 @@ if sys.platform == "linux":
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from . import net as N
 from .rollout import HIDDEN_CARDS, Pool, pack, unpack
@@ -146,6 +147,10 @@ def parse(argv=None):
     a.add_argument("--gamma", type=float, default=0.999, help="flat 模式下每步折扣")
     a.add_argument("--lam", type=float, default=0.95, help="flat 模式下每步 GAE lambda")
     a.add_argument("--vf-coef", type=float, default=0.5)
+    a.add_argument("--outcome-coef", type=float, default=0.25,
+                   help="DEVLOG 88：过第一幕 / 过第二幕 / 通关三个概率头的损失系数（0 = 不训练，仍输出）")
+    a.add_argument("--outcome-lam", type=float, default=1.0,
+                   help="DEVLOG 88：概率头目标的 lambda（1 = 用整局实际结果，只在本批末尾用旧预测接上）")
     a.add_argument("--no-value-norm", dest="value_norm", action="store_false",
                    help="关闭价值目标归一化（默认开启并带 PopArt 输出层平滑缩放）")
     # 熵正则衰减（DEVLOG 64）：原 0.01 -> 0.001 / 3000 轮按 3 天 A100 估算，在 5090 跑 482 轮后仍高达 0.0086，
@@ -330,6 +335,48 @@ def two_level_gae(rew, done, val, combat, floor, fight, last_val, last_combat, l
         g_mc = r + nonterm * disc * g_mc
         mc[t] = g_mc
     return adv, adv + val, mc
+
+
+OUTCOME_NAMES = ("act1", "act2", "win")
+_OUTCOME_ACTS = np.array([1, 2, 1 << 30])       # 里程碑 k 在 acts >= 这个数时已达成；通关在决策时永远未达成
+
+
+def outcome_achieved(acts) -> np.ndarray:
+    """[...] 已过幕数 -> [..., 3] 布尔：过第一幕、过第二幕、通关这三个里程碑在该局面是否已经达成。"""
+    return np.asarray(acts)[..., None] >= _OUTCOME_ACTS
+
+
+def outcome_targets(prob, acts, done, end, last_prob, last_acts, lam=1.0):
+    """DEVLOG 88：三个概率头的训练目标（与奖励无关）。
+    y_k(s) = 这一局从 s 出发最终达成里程碑 k（过第一幕、过第二幕、通关）的概率；s 时已达成的记 1。
+    目标是 lambda 回报：G[t] = (1 - lam) * ŷ[t+1] + lam * G[t+1]，ŷ = 已达成 ? 1 : 旧预测；
+    局在 t 结束时 G[t] = end[t]（死亡 / 判负 = 是否已达成；通关 = 全 1；练习战赢 = 已达成 ? 1 : 战后局面的旧预测）；
+    本批最后一步之后用下一个局面的旧预测接上。
+    prob [T, n, 3] 采样时的旧预测（概率）；acts [T, n]；done [T, n]；end [T, n, 3]（只读 done 的行）；
+    last_prob [n, 3]、last_acts [n]：本批之后的局面。返回 (目标 [T, n, 3]，掩码 [T, n, 3] = 尚未达成)。"""
+    prob = np.asarray(prob, np.float64)
+    T = prob.shape[0]
+    reached = outcome_achieved(acts)
+    hat_last = np.where(outcome_achieved(last_acts), 1.0, np.asarray(last_prob, np.float64))
+    tgt = np.zeros(prob.shape, np.float32)
+    g_next, hat_next = hat_last, hat_last
+    for t in reversed(range(T)):
+        g = (1.0 - lam) * hat_next + lam * g_next
+        g = np.where(np.asarray(done[t], bool)[:, None], np.asarray(end[t], np.float64), g)
+        g = np.where(reached[t], 1.0, g)
+        tgt[t] = g
+        g_next, hat_next = g, np.where(reached[t], 1.0, prob[t])
+    return tgt, ~reached
+
+
+def outcome_end(step, boot_prob=None) -> np.ndarray:
+    """一局在这一步结束时三个里程碑的结果；练习战赢了（有 boot）时未达成的用战后局面的旧预测。"""
+    info = step.info or {}
+    base = outcome_achieved(int(info.get("acts", 0))).astype(np.float64)
+    base[2] = float(bool(info.get("won")))
+    if boot_prob is not None:
+        base = np.where(base > 0, 1.0, np.asarray(boot_prob, np.float64))
+    return base.astype(np.float32)
 
 
 def normalize_by_group(adv, groups):
@@ -540,8 +587,9 @@ class Trainer:
 
     # ---------------------------------------------------------------- 策略推理
     @torch.no_grad()
-    def policy(self, packed, allowed, hidden=None):
-        """对一批待决策局面跑网络推理，返回与输入顺序一一对应的 (采样动作, log概率, 真实单位价值估计)。
+    def policy(self, packed, allowed, hidden=None, outcome=False):
+        """对一批待决策局面跑网络推理，返回与输入顺序一一对应的 (采样动作, log概率, 真实单位价值估计)；
+        ``outcome=True`` 时再多返回 [n, 3] 的过第一幕 / 过第二幕 / 通关概率（DEVLOG 88）。
         内部同样按序列长度分桶并受 infer_tokens 上限保护，防止大牌组或水晶球撑爆推理显存。"""
         model = self.actor if self.actor is not None else self.net
         if self.actor is None:
@@ -550,6 +598,7 @@ class Trainer:
         acts_out = np.empty(n, np.int64)
         logps_out = np.empty(n, np.float32)
         vals_out = np.empty(n, np.float32)
+        out_prob = np.empty((n, 3), np.float32)
         pad_to = PAD_ALIGN if self.dev.type == "cuda" else 1
         use_pin = self.dev.type == "cuda"
         lengths = entity_lengths(packed) if n > 1 else None
@@ -572,9 +621,13 @@ class Trainer:
             acts_out[idx] = a.cpu().numpy()
             logps_out[idx] = lp.gather(1, a[:, None])[:, 0].cpu().numpy()
             vals_out[idx] = self._value_out(out["value"].float(), self.actor_vnorm).cpu().numpy()
+            if outcome:
+                out_prob[idx] = torch.sigmoid(out["outcome"].float()).cpu().numpy()
             t2 = time.perf_counter()        # .cpu() 等待本块 GPU 完成
             self.ctiming["collect_prepare"] += t1 - t0
             self.ctiming["collect_network"] += t2 - t1
+        if outcome:
+            return acts_out, logps_out, vals_out, out_prob
         return acts_out, logps_out, vals_out
 
     def _collate(self, packed, pad_to, pin):
@@ -641,7 +694,7 @@ class Trainer:
         return self.vnorm.normalize(targets).astype(np.float32)
 
     # ---------------------------------------------------------------- 同步采样
-    def _record_before(self, buf, prev, act, logp, val, use_hidden):
+    def _record_before(self, buf, prev, act, logp, val, use_hidden, oprob=None):
         """一步决策中"出动作之前"就能确定的部分：观察、合法动作、动作、log 概率、价值、战斗/层数/场次。"""
         packed = [s.obs for s in prev]
         buf["obs"].append(packed); buf["allowed"].append([s.allowed for s in prev])
@@ -651,43 +704,55 @@ class Trainer:
         buf["combat"].append(np.array([bool(x["in_combat"]) for x in packed]))
         buf["floor"].append(np.array([s.floor for s in prev], np.int64))
         buf["fight"].append(np.array([s.fight for s in prev], np.int64))
+        buf["acts"].append(np.array([s.acts for s in prev], np.int64))
+        buf["oprob"].append(oprob if oprob is not None else np.zeros((len(prev), 3), np.float32))
 
     def _record_after(self, buf, steps, finished, use_hidden, two_level):
         """模拟器执行完这一步后：奖励（含练习战胜利的价值自举）、是否结束、结束局的信息。"""
         rew_t = np.array([s.reward for s in steps], np.float32)
         boots = [(i, s.boot) for i, s in enumerate(steps) if s.boot is not None]
+        q_boot = {}
         if boots:       # 练习战胜利：用战后奖励界面的价值估计做收尾结算（同层不额外打折）
             obs_b = [x for _, x in boots]
-            _, _, v_b = self.policy(obs_b, [np.ones(len(x["cand_type"]), bool) for x in obs_b],
-                                    [np.zeros(HIDDEN_CARDS, np.int32) for _ in obs_b] if use_hidden else None)
+            _, _, v_b, q_b = self.policy(obs_b, [np.ones(len(x["cand_type"]), bool) for x in obs_b],
+                                         [np.zeros(HIDDEN_CARDS, np.int32) for _ in obs_b] if use_hidden else None,
+                                         outcome=True)
             rew_t[[i for i, _ in boots]] += (1.0 if two_level else self.args.gamma) * v_b
+            q_boot = {i: q for (i, _), q in zip(boots, q_b)}
+        end = np.zeros((len(steps), 3), np.float32)
+        for i, s in enumerate(steps):
+            if s.done:
+                end[i] = outcome_end(s, q_boot.get(i))
+        buf["oend"].append(end)
         buf["rew"].append(rew_t)
         buf["done"].append(np.array([s.done for s in steps], bool))
         finished += [s.info for s in steps if s.info]
 
     def _policy_on(self, steps, use_hidden):
         return self.policy([s.obs for s in steps], [s.allowed for s in steps],
-                           [s.hidden for s in steps] if use_hidden else None)
+                           [s.hidden for s in steps] if use_hidden else None, outcome=True)
 
     def _rollout_lockstep(self, pool, steps, per_game, use_hidden, two_level):
         """旧做法（--no-overlap）：所有对局一起等显卡，再一起等模拟器。"""
-        buf = {k: [] for k in ("obs", "allowed", "hidden", "act", "logp", "val", "rew", "done", "combat", "floor", "fight")}
+        buf = {k: [] for k in ("obs", "allowed", "hidden", "act", "logp", "val", "rew", "done", "combat", "floor", "fight",
+                               "acts", "oprob", "oend")}
         finished = []
         for _ in range(per_game):
-            act, logp, val = self._policy_on(steps, use_hidden)
-            self._record_before(buf, steps, act, logp, val, use_hidden)
+            act, logp, val, oprob = self._policy_on(steps, use_hidden)
+            self._record_before(buf, steps, act, logp, val, use_hidden, oprob)
             t_env = time.perf_counter()
             steps = pool.act(act.tolist())
             self.ctiming["collect_simulator"] += time.perf_counter() - t_env
             self._record_after(buf, steps, finished, use_hidden, two_level)
-        _, _, last_val = self._policy_on(steps, use_hidden)
+        _, _, last_val, buf["last_q"] = self._policy_on(steps, use_hidden)
         return buf, finished, steps, last_val
 
     def _rollout_overlap(self, pool, groups, steps, per_game, use_hidden, two_level):
         """DEVLOG 77：两组模拟进程轮流——显卡给一组出动作时，另一组在模拟器里执行上一步。
         每组仍是同一版网络、同策略采样，学习过程与锁步完全相同，只是不再互相干等。
         各组单独记录，最后按原来的对局顺序（先第 0 组的进程，再第 1 组）拼回 [时间, 对局]。"""
-        keys = ("obs", "allowed", "hidden", "act", "logp", "val", "rew", "done", "combat", "floor", "fight")
+        keys = ("obs", "allowed", "hidden", "act", "logp", "val", "rew", "done", "combat", "floor", "fight",
+                "acts", "oprob", "oend")
         g = pool.games
         cur = [[s for w in ws for s in steps[w * g:(w + 1) * g]] for ws in groups]
         bufs = [{k: [] for k in keys} for _ in groups]
@@ -700,8 +765,8 @@ class Trainer:
                     cur[k] = pool.recv(ws)              # 通常早已算完，几乎不等
                     self.ctiming["collect_simulator"] += time.perf_counter() - t_env
                     self._record_after(bufs[k], cur[k], finished, use_hidden, two_level)
-                act, logp, val = self._policy_on(cur[k], use_hidden)
-                self._record_before(bufs[k], cur[k], act, logp, val, use_hidden)
+                act, logp, val, oprob = self._policy_on(cur[k], use_hidden)
+                self._record_before(bufs[k], cur[k], act, logp, val, use_hidden, oprob)
                 pool.send(ws, act.tolist())             # 不等结果，转去给另一组算
                 in_flight[k] = True
         for k, ws in enumerate(groups):
@@ -709,14 +774,16 @@ class Trainer:
             cur[k] = pool.recv(ws)
             self.ctiming["collect_simulator"] += time.perf_counter() - t_env
             self._record_after(bufs[k], cur[k], finished, use_hidden, two_level)
-        last_vals = [self._policy_on(cur[k], use_hidden)[2] for k in range(len(groups))]
+        lasts = [self._policy_on(cur[k], use_hidden) for k in range(len(groups))]
+        last_vals = [x[2] for x in lasts]
         buf = {k: [] for k in keys}
         for t in range(per_game):
             for key in ("obs", "allowed", "hidden"):
                 if bufs[0][key]:
                     buf[key].append([x for b in bufs for x in b[key][t]])
-            for key in ("act", "logp", "val", "rew", "done", "combat", "floor", "fight"):
+            for key in ("act", "logp", "val", "rew", "done", "combat", "floor", "fight", "acts", "oprob", "oend"):
                 buf[key].append(np.concatenate([b[key][t] for b in bufs]))
+        buf["last_q"] = np.concatenate([x[3] for x in lasts])
         return buf, finished, [s for c in cur for s in c], np.concatenate(last_vals)
 
     def collect(self, pool, steps):
@@ -767,9 +834,15 @@ class Trainer:
                 "value_mean": float(val.mean()), "value_std": float(val.std()),
                 "return_std": float(full_return.std()), "advantage_std": float(adv.std())}
         flat = lambda x: [y for row in x for y in row]
+        o_t, o_m = outcome_targets(np.stack(buf["oprob"]), np.stack(buf["acts"]), done, np.stack(buf["oend"]),
+                                   buf["last_q"], np.array([s.acts for s in steps]), self.args.outcome_lam)
+        o_t, o_m, o_p = o_t.reshape(-1, 3), o_m.reshape(-1, 3), np.stack(buf["oprob"]).reshape(-1, 3)
+        diag["outcome"] = {name: {"pred": float(o_p[o_m[:, k], k].mean()) if o_m[:, k].any() else None,
+                                  "target": float(o_t[o_m[:, k], k].mean()) if o_m[:, k].any() else None,
+                                  "samples": int(o_m[:, k].sum())} for k, name in enumerate(OUTCOME_NAMES)}
         batch = {"obs": flat(buf["obs"]), "allowed": flat(buf["allowed"]), "act": np.concatenate(buf["act"]),
                  "logp": np.concatenate(buf["logp"]), "adv": adv.reshape(-1), "ret": ret.reshape(-1),
-                 "val": val.reshape(-1), "combat": combat.reshape(-1), "diag": diag}
+                 "val": val.reshape(-1), "combat": combat.reshape(-1), "out_t": o_t, "out_m": o_m, "diag": diag}
         if use_hidden:
             batch["hidden"] = np.stack(flat(buf["hidden"]))
         return batch, finished, steps, time.time() - t0
@@ -789,7 +862,8 @@ class Trainer:
             ret_target = self._update_value_norm(batch["ret"])
         else:
             ret_target = batch["ret"]
-        stats = {"policy_loss": [], "value_loss": [], "entropy": [], "kl": [], "clipfrac": []}
+        stats = {"policy_loss": [], "value_loss": [], "entropy": [], "kl": [], "clipfrac": [], "outcome_loss": []}
+        has_out = "out_t" in batch
         self.net.train()
         stop = False
         optimizer_steps, kl_max, kl_stop_at, kl_lag = 0, float("-inf"), None, None
@@ -807,7 +881,7 @@ class Trainer:
                 # 在 GPU 上按每块真实样本占比加权累加统计量：
                 # 1) 避免每个 microbatch 调 5 次 .item() 把 CPU/GPU 流水线卡死；
                 # 2) 防止末尾小块（如长序列切出的十几行）在 KL 早停判断里占比过大。
-                mb_metrics = torch.zeros(5, dtype=torch.float64, device=self.dev)
+                mb_metrics = torch.zeros(6, dtype=torch.float64, device=self.dev)
                 for idx in microbatches(mb, a.micro, lengths, a.micro_tokens if a.sort_micro else 0):
                     t0 = time.perf_counter()
                     b = self._collate([batch["obs"][i] for i in idx], pad_to, use_pin)
@@ -846,13 +920,20 @@ class Trainer:
                     p_all = lp_all.exp()
                     ent = -(p_all * lp_all.masked_fill(~allowed, 0.0)).sum(-1).mean()
                     weight = len(idx) / len(mb)
-                    loss = (pl + a.vf_coef * vl - ent_coef * ent) * weight
+                    if has_out:     # DEVLOG 88：三个概率头，只在尚未达成的里程碑上算
+                        OT = torch.from_numpy(batch["out_t"][idx]).to(self.dev)
+                        OM = torch.from_numpy(batch["out_m"][idx].astype(np.float32)).to(self.dev)
+                        ol = (F.binary_cross_entropy_with_logits(out["outcome"].float(), OT, reduction="none")
+                              * OM).sum() / OM.sum().clamp(min=1.0)
+                    else:
+                        ol = torch.zeros((), device=self.dev)
+                    loss = (pl + a.vf_coef * vl - ent_coef * ent + a.outcome_coef * ol) * weight
                     loss.backward()
                     with torch.no_grad():
                         kl_chunk = (old - lp).mean()
                         clip_chunk = ((ratio - 1).abs() > a.clip).float().mean()
                         mb_metrics += weight * torch.stack(
-                            (pl.detach(), vl.detach(), ent.detach(), kl_chunk, clip_chunk)
+                            (pl.detach(), vl.detach(), ent.detach(), kl_chunk, clip_chunk, ol.detach())
                         ).double()
                     t2 = time.perf_counter()
                     self.timing["learn_prepare"] += t1 - t0
@@ -866,11 +947,12 @@ class Trainer:
                 self.opt.step()
                 self.opt_steps += 1
                 # 每个 minibatch 结束时只同步 1 次标量（每次更新共 32 次，替代原先的 1,000+ 次）
-                pl_v, vl_v, ent_v, mb_kl, clip_v = mb_metrics.cpu().tolist()
+                pl_v, vl_v, ent_v, mb_kl, clip_v, ol_v = mb_metrics.cpu().tolist()
                 self.timing["learn_optimizer"] += time.perf_counter() - t3
                 optimizer_steps += 1
                 stats["policy_loss"].append(pl_v); stats["value_loss"].append(vl_v)
                 stats["entropy"].append(ent_v); stats["kl"].append(mb_kl); stats["clipfrac"].append(clip_v)
+                stats["outcome_loss"].append(ol_v)
                 kl_max = max(kl_max, mb_kl)
                 if kl_lag is None:
                     # 并行采样时这批数据来自上一版网络，第一个 minibatch（还没走任何一步）量到的 KL

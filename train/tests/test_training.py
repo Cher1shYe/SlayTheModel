@@ -59,17 +59,83 @@ def test_stall_and_cap_are_losses():
     assert d.decide(s).verdict == "cap"
 
 
-_OLD_REWARD = {"floor": 0.01, "elite": 0.02, "boss": 0.1, "win": 1.6, "death": -0.1, "hp": 0.1}   # DEVLOG 53-84
+_OLD_REWARD = {"floor": 0.01, "elite": 0.02, "boss": 0.1, "win": 1.6, "death": -0.1, "hp": 0.1,
+               "combat_hp": 0.0, "act": 0.0, "relic": 0.0, "upgrade": 0.0}   # DEVLOG 53-84
 
 
-def test_default_reward_is_win_only():
-    """DEVLOG 85: only a win scores; floors, elites, bosses, HP and death are 0."""
+def test_default_reward_weights():
+    """DEVLOG 87: act +1, win +1, floor +0.01, relic +0.02, combat HP -0.03 of the fight's entry HP."""
+    assert rewards.Reward().weights == {"floor": 0.01, "elite": 0.0, "boss": 0.0, "win": 1.0, "death": 0.0,
+                                        "hp": 0.0, "combat_hp": -0.03, "act": 1.0, "relic": 0.02, "upgrade": 0.0}
+
+
+def test_combat_hp_is_a_fraction_of_the_entry_hp():
+    P = rewards.Progress
     r = rewards.Reward()
-    assert r.weights == {"floor": 0.0, "elite": 0.0, "boss": 0.0, "win": 1.0, "death": 0.0, "hp": 0.0}
-    a = rewards.Progress(5, 50, 80, 0, 0, False, False)
-    assert r(a, rewards.Progress(17, 10, 80, 2, 1, False, False))[0] == 0.0
-    assert r(a, rewards.Progress(5, 0, 80, 0, 0, True, False))[0] == 0.0
-    assert r(a, rewards.Progress(49, 60, 80, 0, 4, True, True))[0] == 1.0
+    fight = P(5, 50, 80, 0, 0, False, False, True, fight_hp=60)
+    total, parts = r(fight, P(5, 42, 80, 0, 0, False, False, True, fight_hp=60))        # hit for 8
+    assert abs(total + 0.03 * 8 / 60) < 1e-12 and {k for k, v in parts.items() if v} == {"combat_hp"}
+    assert r(fight, P(5, 58, 80, 0, 0, False, False, True, fight_hp=60))[0] == 0.0      # heal: no pay-back
+    # death or a driver verdict loses all remaining HP; a whole lost fight costs exactly the weight
+    assert abs(r(fight, P(5, 0, 80, 0, 0, True, False, True, fight_hp=60))[0] + 0.03 * 50 / 60) < 1e-12
+    assert abs(r(fight, P(5, 50, 80, 0, 0, True, False, True, fight_hp=60))[0] + 0.03 * 50 / 60) < 1e-12
+    # the same 20 HP costs more when the fight began with less HP
+    hi = r(P(5, 80, 80, 0, 0, False, False, True, fight_hp=80), P(5, 60, 80, 0, 0, False, False, True, fight_hp=80))[0]
+    lo = r(P(5, 25, 80, 0, 0, False, False, True, fight_hp=25), P(5, 5, 80, 0, 0, False, False, True, fight_hp=25))[0]
+    assert abs(hi + 0.0075) < 1e-12 and abs(lo + 0.024) < 1e-12
+    out = P(5, 50, 80, 0, 0, False, False, False)
+    assert r(out, P(5, 30, 80, 0, 0, False, False, False))[0] == 0.0       # outside fights HP is not scored
+    assert r(out, P(5, 70, 80, 0, 0, False, False, False))[0] == 0.0
+
+
+def test_act_floor_relic_upgrade_terms():
+    P = rewards.Progress
+    r = rewards.Reward()
+    a = P(5, 50, 80, 0, 0, False, False, relics=2, upgrades=1)
+    assert abs(r(a, P(6, 50, 80, 0, 0, False, False, relics=2, upgrades=1))[0] - 0.01) < 1e-12
+    assert abs(r(a, P(5, 50, 80, 0, 0, False, False, relics=3, upgrades=1))[0] - 0.02) < 1e-12
+    assert r(a, P(5, 50, 80, 0, 0, False, False, relics=1, upgrades=1))[0] == 0.0     # losing a relic: 0
+    assert r(a, P(5, 50, 80, 0, 0, False, False, relics=2, upgrades=3))[0] == 0.0     # upgrade weight 0
+    assert r(a, P(5, 50, 80, 0, 1, False, False, acts=1, relics=2, upgrades=1))[0] == 1.0   # act 1 boss
+    end = P(49, 60, 80, 0, 3, False, False, True, fight_hp=70, acts=2, relics=2, upgrades=1)
+    assert r(end, P(49, 60, 80, 0, 4, True, True, False, acts=2, relics=2, upgrades=1))[0] == 1.0  # act 3 = win
+    up = rewards.Reward({"upgrade": 0.01})
+    assert abs(up(a, P(5, 50, 80, 0, 0, False, False, relics=2, upgrades=3))[0] - 0.02) < 1e-12
+
+
+class _FakeRC:
+    """Just enough of RunContext for Game._advance: one step that ends a boss fight alive."""
+    def __init__(self, act, hp=40):
+        self.act, self.hp, self.max_hp, self.floor = act, hp, 80, 17
+        self.screen, self.combat_is_elite, self.combat_is_boss = sim.RunScreen.COMBAT, False, True
+        self.is_terminal = self.won = False
+        self.relics, self.deck = [1], [(73, True, 1, 1)]
+
+    def step_combat(self, *handle):
+        self.screen, self.hp = sim.RunScreen.REWARDS, 35
+        return True
+
+
+def test_boss_win_counts_acts_1_and_2_only(monkeypatch):
+    """Beating the act 1 / act 2 boss gives act +1; the first act 3 boss does not (act 3 ends with the win)."""
+    class S:
+        facts = {"combat": {}}
+    monkeypatch.setattr(p, "candidate_handle", lambda state, index: (0,))
+    for act, want_acts in ((0, 1), (1, 1), (2, 0)):
+        g = rollout.Game(11, 10)
+        g.rc, g.fight_hp = _FakeRC(act), 60
+        g.prog = rewards.progress(g.rc, 0, 0, 0, 60)
+        r = g._advance(S(), 0)
+        assert g.bosses == 1 and g.acts == want_acts
+        assert abs(r - (want_acts - 0.03 * 5 / 60)) < 1e-12      # act reward and the last hit (40 -> 35)
+
+
+def test_stall_in_fight_loses_remaining_hp():
+    """A driver verdict in a fight must not be cheaper than dying: _finish keeps in_combat and fight_hp."""
+    g = rollout.Game(11, 10)
+    g.prog = rewards.Progress(g.prog.floor, 30, 80, 0, 0, False, False, True, fight_hp=60)
+    r, info = g._finish("stall")
+    assert abs(r + 0.03 * 30 / 60) < 1e-12 and info["reason"] == "stall"
 
 
 def test_reward_terms():

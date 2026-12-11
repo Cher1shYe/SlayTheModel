@@ -9,9 +9,10 @@
   1 第二幕       -> 进入第三幕后的首个局面
   2 第三幕前段   -> 击败第三幕第一个 Boss 后的首个局面（A10 双 Boss）
   3 第三幕后段   -> 模拟器确认整局通关
-分支在本段内死亡记 C = Y = 0；到达终点记 C = 1，Y = 终点局面的价值估计（第 3 段 Y = 1，由训练端算）。
+分支在本段内死亡记 C = Y = 0；到达终点记 C = 1，Y = 终点局面的通关概率（outcome 头，DEVLOG 88；第 3 段 Y = 1，
+由训练端算）。
 
-分叉点（``ForkGame``）：整局（非练习战）里屏幕是选牌、事件、先古或地图，且允许的动作有 2 至 4 个的
+分叉点（``ForkGame``）：整局（非练习战）里屏幕是选牌、事件、先古、地图或篝火（DEVLOG 88），且允许的动作有 2 至 4 个的
 决策；第 3 段另外允许最终 Boss 战第一个这样的决策（方案："两场 Boss 间没有局外选择时"）。每个进程
 每段一个蓄水池，本轮结束时按段均匀挑 ``n_roots`` 个（后面的段不至于因为局面少而永远抽不到）。
 
@@ -37,22 +38,21 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .rollout import Game, PracticePool, Pool, pack
+from .rollout import Game, PracticePool, Pool, pack, stage_of
 
-FORK_SCREENS = ("card_reward", "event", "neow", "map")
+# DEVLOG 88：加上篝火（rest：休息 / 锻造 / 遗物给的其他选项），比较这一幕里睡觉和敲牌的价值。
+FORK_SCREENS = ("card_reward", "event", "neow", "map", "rest")
 STAGE_NAMES = ("act1", "act2", "act3_first_boss", "act3_final_boss")
 STAGE_WEIGHTS = (1.0, 1.5, 2.0, 2.5)        # 方案表里的 w
 MIN_ALLOWED, MAX_ALLOWED = 2, 4
 RESERVOIR = 8                               # 每段蓄水池容量（每进程、每轮）
 
 
-def stage_of(act: int, bosses: int) -> int:
-    """局面所属的段：幕号 0/1 各一段；第三幕按是否已击败第三幕第一个 Boss（累计 Boss 胜场 >= 3）分两段。"""
-    if act <= 0:
-        return 0
-    if act == 1:
-        return 1
-    return 2 if bosses < 3 else 3
+def action_label(action) -> str:
+    """候选的简短名字：动作种类，第一个参数是字符串时带上它（rest:HEAL、rest:SMITH、event_option:...）。"""
+    key = action.key
+    first = key.args[0] if key.args else None
+    return f"{key.kind}:{first}" if isinstance(first, str) else key.kind
 
 
 def driver_state(driver) -> dict:
@@ -71,6 +71,8 @@ class Root:
     obs: dict                   # 打包的网络输入（训练端在根局面上算新旧概率）
     allowed: np.ndarray         # [C] bool
     digest: bytes               # 网络输入哈希：恢复后核对用
+    screen: str = ""            # DEVLOG 88：分叉点所在界面（日志按界面统计）
+    labels: tuple = ()          # DEVLOG 88：每个候选的简短名字（如 rest:HEAL / rest:SMITH），只用于日志
 
 
 class RootSampler:
@@ -147,8 +149,10 @@ class ForkGame(Game):
         if state.facts["combat"] is not None:
             self._final_boss_fight = (state.facts["run"]["floor"], state.facts["run"]["combatsFought"])
         elites, bosses, act = self.elites, self.bosses, int(rc.act)
+        screen = "boss_fight" if state.facts["combat"] is not None else state.facts["screen"]
         self.sampler.offer(stage, lambda: Root(zlib.compress(rc.snapshot(), 1), pre, elites, bosses, stage, act,
-                                               pack(d.obs), d.allowed.copy(), decision_hash(d.obs)))
+                                               pack(d.obs), d.allowed.copy(), decision_hash(d.obs),
+                                               screen, tuple(action_label(x) for x in state.actions)))
 
 
 class Branch:
@@ -265,7 +269,8 @@ class ForkPhase:
         self.results = []
 
     def root_info(self) -> list[dict]:
-        return [{"root": rid, "stage": r.stage, "obs": r.obs, "allowed": r.allowed} for rid, r in enumerate(self.roots)]
+        return [{"root": rid, "stage": r.stage, "obs": r.obs, "allowed": r.allowed, "screen": r.screen,
+                 "labels": r.labels} for rid, r in enumerate(self.roots)]
 
     def _fill(self, i):
         """位置 i 空着时一直取任务，直到拿到一个需要网络决策的分支或队列空。"""

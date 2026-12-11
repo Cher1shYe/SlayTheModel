@@ -83,17 +83,21 @@ python -m spire_rl.ppo --run runs/5090-medium2 --size medium --machine 5090 --ho
 
 ### 3.1 PPO + 分叉 GRPO（DEVLOG 85，方案见 `docs/plan.md` 第 8 节）
 
-奖励已改为只有通关 1（`rewards.py`，`ppo.py` 也受影响）。联合训练与它的纯 PPO 对照用同一个入口：
+奖励（DEVLOG 87）：每过一幕 +1（第三幕打完两个 Boss 即通关，由通关 +1 给）、每层 +0.01、每多一件遗物 +0.02、战斗中掉血扣 0.03 × 掉的血 / 进这场战斗时的血量（战斗中死亡或判负扣掉剩余全部血量，一场最多 0.03）；永久升级一项保留但权重 0（`rewards.py`，`ppo.py` 也受影响）。联合训练与它的纯 PPO 对照用同一个入口：
 
 ```sh
-python -m spire_rl.grpo --run runs/5090-grpo1 --size medium --machine 5090 --hours 11.5          # 联合训练，α 从 0 开始
+python -m spire_rl.grpo --run runs/5090-grpo2 --size medium --machine 5090 --games 32 --hours 11.5   # 联合训练，α 从 0 开始（grpo1 用的是旧奖励，不要续）
 python -m spire_rl.grpo --run runs/5090-ppo-win --size medium --machine 5090 --hours 11.5 --no-fork   # 同样设置的纯 PPO 对照
 ```
 
 - **α 只能手动改**：续训时加 `--fork-alpha 0.1` 就从这次起改成 0.1，并在 `log.jsonl` 记一行 `fork_alpha_change`（更新次数、旧值、新值）；之后续训不写这个参数就沿用 0.1；要改回 0 必须显式写 `--fork-alpha 0`。超出 [0, 1] 会直接报错退出。
 - **对照怎么做**：从同一个检查点复制出两个目录，一个 `--fork-alpha 0`、一个 `--fork-alpha 0.1`，跑相同时长，再用同一批没参与训练的种子评估。
+- **`--games 32`**（DEVLOG 89）：每个采样进程同时跑 32 局（预设 16）。grpo1 里模拟器每次更新只用约 1.7 秒、显存峰值约 8 GB，时间都在显卡上，批大一点显卡效率更高；未实测，去掉即回到 16。
 - **其他参数**：`--fork-beta 0.25`（分叉损失强度）、`--fork-m 4`（每个动作试几次）、`--fork-roots 2`（每个采样进程每轮几个分叉点）、`--fork-slots 16`、`--fork-max-decisions 3000`。默认 `--gamma-floor 1`。
 - **看什么**：`log.jsonl` 每行的 `fork`：`stages` 下各段见过的分叉点数（offered）、实际分叉数（roots）、有效组数（valid）、平均 C / Y、同分组数（same_C / same_Y，这些组没有梯度）；`branch_decisions`（分支一共走了多少个决策，全部要显卡推理但不进 PPO 样本）、`seconds`（分叉阶段耗时）、`missing`（超时、异常的分支数）。`fork_learn` 是分叉损失。
+- **三个概率头**（DEVLOG 88）：网络另外估"过第一幕 / 过第二幕 / 通关"的概率，按每局实际结果训练，与奖励无关（`--outcome-coef 0.25`，0 = 不训练）。日志 `outcome` 下每项的 `pred`（平均预测）与 `target`（平均目标）应该越来越接近；`outcome_loss` 是它的损失。分叉的 Y 用其中的通关概率。
+- **篝火分叉**（DEVLOG 88）：`fork.screens` 是每种界面的分叉点数；`fork.rest` 给篝火每个选项（`rest:HEAL` 休息、`rest:SMITH` 锻造）在各分叉点撑到本幕结束的平均比例，可以直接看模型这一幕里睡觉和敲牌哪个更能过幕。锻造后选哪张牌由策略决定，不单独分叉。
+- **评估**（DEVLOG 88）：`python -m spire_rl.evaluate --checkpoint runs/5090-grpo2/ema.pt` 的结果里 `stages` 给各段通过率，以及进入第二幕 / 第三幕 / 第三幕后段的局按当时的通关概率分高低两组后各自的最终通关数（方案 8.1"看哪些结果再调"，决定要不要调 α 时用）。
 - **分叉很贵**：每个分叉点要跑 允许动作数 × M 条分支（默认 8–16 条），每条走到本段终点。先看 `branch_decisions` 和 `seconds`，太慢就减 `--fork-roots`。
 
 ## 4. Colab L4 训练（Google AI Pro 额度）

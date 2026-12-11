@@ -6,11 +6,14 @@ from spire_rl import ppo
 from spire_rl.rollout import Pool
 
 
-def _first_allowed(self, packed, allowed, hidden=None):
+def _first_allowed(self, packed, allowed, hidden=None, outcome=False):
     n = len(packed)
     act = np.array([int(np.flatnonzero(a)[0]) for a in allowed], np.int64)
     # A value that depends on the state, so GAE/targets are compared on real numbers.
     val = np.array([len(x["kind"]) / 100.0 for x in packed], np.float32)
+    if outcome:     # DEVLOG 88: state-dependent outcome probabilities, so their targets are compared too
+        prob = np.stack([val, val / 2, val / 4], 1).astype(np.float32)
+        return act, np.zeros(n, np.float32), val, prob
     return act, np.zeros(n, np.float32), val
 
 
@@ -47,7 +50,7 @@ def test_overlap_collects_the_same_batch_as_lockstep(tmp_path, monkeypatch):
     over = _collect(tmp_path, True, monkeypatch)
     assert len(lock[2]) == len(over[2])
     for bl, bo in ((lock[0], over[0]), (lock[1], over[1])):
-        for k in ("act", "logp", "adv", "ret", "val", "combat"):
+        for k in ("act", "logp", "adv", "ret", "val", "combat", "out_t", "out_m"):
             assert np.array_equal(bl[k], bo[k]), k
         assert len(bl["obs"]) == len(bo["obs"]) == 60
         for x, y in zip(bl["obs"], bo["obs"]):
