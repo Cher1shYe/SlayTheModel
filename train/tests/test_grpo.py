@@ -25,6 +25,17 @@ def test_fork_advantage_matches_the_plan_example():
     assert not fork_advantage(np.array([1.0, 1.0, 1.0]), np.array([0.2, 0.3, 0.5])).any()   # same score: no gradient
 
 
+def test_fork_advantage_min_std_does_not_blow_up_tiny_differences():
+    """DEVLOG 90: C is a return now; a gap far below one floor (0.01) must not become a unit-size advantage."""
+    p = np.array([0.5, 0.5])
+    tiny = np.array([0.0201, 0.0200])
+    assert np.allclose(np.abs(fork_advantage(tiny, p)), 1.0)                  # plain: amplified to +-1
+    small = fork_advantage(tiny, p, 0.01)
+    assert np.allclose(small, [0.005, -0.005])                                 # floored: kept small
+    big = np.array([0.30, 0.10])                                              # a real gap: unchanged
+    assert np.allclose(fork_advantage(big, p, 0.01), fork_advantage(big, p))
+
+
 def test_root_sampler_draws_stages_evenly():
     s = F.RootSampler(0, capacity=4)
     for i in range(200):
@@ -69,7 +80,7 @@ def test_branch_restores_checks_and_replays_deterministically():
         out = b.start()
         assert "decide" not in b.driver.__dict__                     # a clean driver, no root hook
         r = _play(b, out, random.Random(5))
-        assert r["status"] == "ok" and r["C"] in (0, 1)
+        assert r["status"] == "ok" and r["reached"] in (0, 1) and isinstance(r["C"], float)
         finals.append((r["reason"], r["decisions"], int(b.rc.floor), int(b.rc.hp)))
     assert finals[0] == finals[1]
     bad = F.Root(**{**root.__dict__, "digest": b"x" * 16})
@@ -82,7 +93,7 @@ def test_branch_timeout_is_missing_not_death():
     out = b.start()
     assert out[0] == "done" and out[1]["status"] in ("missing", "ok")
     if out[1]["status"] == "missing":
-        assert out[1]["reason"] == "timeout" and out[1]["C"] is None
+        assert out[1]["reason"] == "timeout" and out[1]["C"] is None and out[1]["reached"] is None
 
 
 def test_branch_stops_at_the_stage_boundary():
@@ -92,14 +103,36 @@ def test_branch_stops_at_the_stage_boundary():
     action = int(np.flatnonzero(root.allowed)[0])
     early = F.Root(**{**root.__dict__, "act": root.act - 1, "stage": 0})
     r = F.Branch(early, 0, action, 3000).start()[1]
-    assert r["status"] == "ok" and r["reason"] == "boundary" and r["C"] == 1 and r["boot"] is not None
+    assert r["status"] == "ok" and r["reason"] == "boundary" and r["reached"] == 1 and r["boot"] is not None
+    assert isinstance(r["C"], float)            # the return so far; the trainer adds V(boot)
     boss = F.Root(**{**root.__dict__, "stage": 2, "bosses": 3})
     r = F.Branch(boss, 0, action, 3000).start()[1]
-    assert r["reason"] == "boundary" and r["C"] == 1
+    assert r["reason"] == "boundary" and r["reached"] == 1
     final = F.Root(**{**root.__dict__, "stage": 3, "bosses": 3})   # stage 3 ends only with a win
     b = F.Branch(final, 0, action, 3000)
     out = b.start()
     assert out[0] == "decide" or out[1]["reason"] != "boundary"
+
+
+def test_branch_score_is_the_run_reward_from_the_root():
+    """DEVLOG 90: a branch scores C with the same reward as the whole game. Dying in act 1 with the default
+    weights: +0.01 per floor climbed, and the HP potential falls from the root's value to 0."""
+    import zlib
+    from spire_rl.sim import sim
+    roots = _roots(need=3)
+    died = 0
+    for k, root in enumerate(roots[:3]):
+        rc = sim.RunContext(); rc.restore(zlib.decompress(root.snapshot))
+        floor0, phi0 = int(rc.floor), 0.05 * int(rc.hp) / max(1, int(rc.max_hp))
+        for action in np.flatnonzero(root.allowed):
+            b = F.Branch(root, k, int(action), 3000)
+            r = _play(b, b.start(), random.Random(int(action)))
+            if r["reason"] == "died":
+                died += 1
+                assert abs(r["C"] - (0.01 * (int(b.rc.floor) - floor0) - phi0)) < 1e-9
+            old = F.Branch(root, k, int(action), 3000, {"relic": 0.02})       # weights reach the branch
+            assert old.reward.weights["relic"] == 0.02
+    assert died
 
 
 def test_fork_phase_runs_every_action_m_times():

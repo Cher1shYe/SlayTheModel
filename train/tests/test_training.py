@@ -63,15 +63,43 @@ _OLD_REWARD = {"floor": 0.01, "elite": 0.02, "boss": 0.1, "win": 1.6, "death": -
                "combat_hp": 0.0, "act": 0.0, "relic": 0.0, "upgrade": 0.0}   # DEVLOG 53-84
 
 
+_DEVLOG87 = {"hp": 0.0, "combat_hp": -0.03, "relic": 0.02}     # DEVLOG 87 (2026-12-10), runs/5090-grpo2
+
+
 def test_default_reward_weights():
-    """DEVLOG 87: act +1, win +1, floor +0.01, relic +0.02, combat HP -0.03 of the fight's entry HP."""
+    """DEVLOG 90: outcomes only (act +1, win +1, floor +0.01) plus the HP potential 0.05; relic and combat HP 0."""
     assert rewards.Reward().weights == {"floor": 0.01, "elite": 0.0, "boss": 0.0, "win": 1.0, "death": 0.0,
-                                        "hp": 0.0, "combat_hp": -0.03, "act": 1.0, "relic": 0.02, "upgrade": 0.0}
+                                        "hp": 0.05, "combat_hp": 0.0, "act": 1.0, "relic": 0.0, "upgrade": 0.0}
+
+
+def test_hp_potential_sums_to_the_same_constant_for_every_run():
+    """DEVLOG 90: every HP change counts (in or out of fights, heals too) and the end state is worth 0, so the
+    whole-run total is -0.05 x starting HP fraction whatever happened; only the timing of the signal differs."""
+    P = rewards.Progress
+    r = rewards.Reward({"floor": 0.0, "act": 0.0, "win": 0.0})
+    start = P(1, 64, 80, 0, 0, False, False)
+    runs = [
+        [P(2, 20, 80, 0, 0, False, False, True), P(2, 0, 80, 0, 0, True, False, True)],        # dies in fight 1
+        [P(2, 40, 80, 0, 0, False, False, True), P(3, 40, 80, 0, 0, False, False),               # wins, rests,
+         P(4, 64, 80, 0, 0, False, False), P(5, 10, 85, 0, 0, False, False, True),               # +max HP,
+         P(5, 0, 85, 0, 0, True, False, True)],                                                  # dies later
+        [P(2, 70, 90, 0, 0, False, False), P(49, 30, 90, 0, 4, True, True)],                     # event, wins
+        [P(2, 54, 80, 0, 0, False, False), P(2, 54, 80, 0, 0, True, False)],                     # driver verdict
+    ]
+    for run in runs:
+        prev, total = start, 0.0
+        for x in run:
+            total += r(prev, x)[0]
+            prev = x
+        assert abs(total + 0.05 * 64 / 80) < 1e-12
+    # the signal still comes when HP moves: a hit in a fight and an event's HP cost both score at once
+    assert abs(r(start, P(1, 54, 80, 0, 0, False, False, True))[0] + 0.05 * 10 / 80) < 1e-12
+    assert abs(r(start, P(1, 54, 80, 0, 0, False, False))[0] + 0.05 * 10 / 80) < 1e-12
 
 
 def test_combat_hp_is_a_fraction_of_the_entry_hp():
     P = rewards.Progress
-    r = rewards.Reward()
+    r = rewards.Reward(_DEVLOG87)
     fight = P(5, 50, 80, 0, 0, False, False, True, fight_hp=60)
     total, parts = r(fight, P(5, 42, 80, 0, 0, False, False, True, fight_hp=60))        # hit for 8
     assert abs(total + 0.03 * 8 / 60) < 1e-12 and {k for k, v in parts.items() if v} == {"combat_hp"}
@@ -90,7 +118,7 @@ def test_combat_hp_is_a_fraction_of_the_entry_hp():
 
 def test_act_floor_relic_upgrade_terms():
     P = rewards.Progress
-    r = rewards.Reward()
+    r = rewards.Reward(_DEVLOG87)
     a = P(5, 50, 80, 0, 0, False, False, relics=2, upgrades=1)
     assert abs(r(a, P(6, 50, 80, 0, 0, False, False, relics=2, upgrades=1))[0] - 0.01) < 1e-12
     assert abs(r(a, P(5, 50, 80, 0, 0, False, False, relics=3, upgrades=1))[0] - 0.02) < 1e-12
@@ -99,7 +127,9 @@ def test_act_floor_relic_upgrade_terms():
     assert r(a, P(5, 50, 80, 0, 1, False, False, acts=1, relics=2, upgrades=1))[0] == 1.0   # act 1 boss
     end = P(49, 60, 80, 0, 3, False, False, True, fight_hp=70, acts=2, relics=2, upgrades=1)
     assert r(end, P(49, 60, 80, 0, 4, True, True, False, acts=2, relics=2, upgrades=1))[0] == 1.0  # act 3 = win
-    up = rewards.Reward({"upgrade": 0.01})
+    assert r(a, P(5, 50, 80, 0, 0, False, False, relics=3, upgrades=1))[0] == 0.02
+    assert rewards.Reward()(a, P(5, 50, 80, 0, 0, False, False, relics=3, upgrades=1))[0] == 0.0   # DEVLOG 90
+    up = rewards.Reward({**_DEVLOG87, "upgrade": 0.01})
     assert abs(up(a, P(5, 50, 80, 0, 0, False, False, relics=2, upgrades=3))[0] - 0.02) < 1e-12
 
 
@@ -127,7 +157,7 @@ def test_boss_win_counts_acts_1_and_2_only(monkeypatch):
         g.prog = rewards.progress(g.rc, 0, 0, 0, 60)
         r = g._advance(S(), 0)
         assert g.bosses == 1 and g.acts == want_acts
-        assert abs(r - (want_acts - 0.03 * 5 / 60)) < 1e-12      # act reward and the last hit (40 -> 35)
+        assert abs(r - (want_acts - 0.05 * 5 / 80)) < 1e-12      # act reward and the HP potential (40 -> 35)
 
 
 def test_stall_in_fight_loses_remaining_hp():
@@ -135,7 +165,10 @@ def test_stall_in_fight_loses_remaining_hp():
     g = rollout.Game(11, 10)
     g.prog = rewards.Progress(g.prog.floor, 30, 80, 0, 0, False, False, True, fight_hp=60)
     r, info = g._finish("stall")
-    assert abs(r + 0.03 * 30 / 60) < 1e-12 and info["reason"] == "stall"
+    assert abs(r + 0.05 * 30 / 80) < 1e-12 and info["reason"] == "stall"      # DEVLOG 90: HP potential to 0
+    g = rollout.Game(11, 10, _DEVLOG87)
+    g.prog = rewards.Progress(g.prog.floor, 30, 80, 0, 0, False, False, True, fight_hp=60)
+    assert abs(g._finish("stall")[0] + 0.03 * 30 / 60) < 1e-12               # DEVLOG 87 combat HP
 
 
 def test_reward_terms():

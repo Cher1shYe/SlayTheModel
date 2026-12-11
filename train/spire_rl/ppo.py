@@ -139,6 +139,9 @@ def parse(argv=None):
     a.add_argument("--warmup-steps", type=int, default=100, help="前多少个优化器步做线性学习率预热（DEVLOG 77 起约 6 次更新）")
     a.add_argument("--clip", type=float, default=0.2)
     a.add_argument("--target-kl", type=float, default=0.03, help="minibatch 的近似 KL 超过该阈值时提前结束本次更新")
+    a.add_argument("--kl-lag-cap", type=float, default=0.03,
+                   help="早停时最多扣掉多少采样滞后造成的 KL（DEVLOG 90）：阈值 = min(滞后, 本值) + target-kl，"
+                        "防止上一次大更新抬高下一次的阈值、连续几次步子过大")
     a.add_argument("--credit", choices=("two-level", "flat"), default="two-level",
                    help="two-level：局内每步 GAE + 局外跨层半马尔可夫 GAE，按爬楼层数打折；flat：旧版每步固定折扣")
     a.add_argument("--gamma-floor", type=float, default=0.99, help="two-level 模式下每爬一层的折扣因子")
@@ -958,7 +961,9 @@ class Trainer:
                     # 并行采样时这批数据来自上一版网络，第一个 minibatch（还没走任何一步）量到的 KL
                     # 就是这一版滞后造成的差距；早停只管"本次更新自己走了多远"，所以从这里起算。
                     kl_lag = mb_kl if self.actor is not None else 0.0
-                if mb_kl > kl_lag + a.target_kl:
+                # DEVLOG 90：滞后最多扣 kl_lag_cap。`runs/5090-grpo2` 第 11–12、36–38 次更新滞后 0.23–0.44，
+                # 阈值跟着抬到 0.26–0.47，一次更新走得太远（裁剪比例 75–88%），之后几乎每局第一场就死。
+                if mb_kl > min(kl_lag, a.kl_lag_cap) + a.target_kl:
                     stop = True
                     kl_stop_at = {"epoch": epoch + 1, "minibatch": mb_index + 1, "rows": len(mb), "kl": mb_kl}
                     break

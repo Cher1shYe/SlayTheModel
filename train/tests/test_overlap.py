@@ -145,10 +145,17 @@ def test_kl_early_stop_counts_from_the_lagged_start(tmp_path):
     assert st["kl_lag"] == 0.0
     assert st["kl_stop"]          # serial rule: the lag alone already exceeds target_kl, it stops early
     torch.manual_seed(0); np.random.seed(0)
-    t2 = ppo.Trainer(ppo.parse(["--run", str(tmp_path / "a")] + base))
+    t2 = ppo.Trainer(ppo.parse(["--run", str(tmp_path / "a")] + base + ["--kl-lag-cap", "100"]))
     t2._setup_actor()
     st2 = t2.learn(dict(batch))
     assert st2["kl_lag"] > 0.05 and st2["kl_lag"] <= st2["kl_max"]
     assert st2["optimizer_steps"] > st["optimizer_steps"]       # async: only the update's own drift counts
     if st2["kl_stop_at"]:
         assert st2["kl_stop_at"]["kl"] > st2["kl_lag"] + 0.05
+    # DEVLOG 90: by default at most --kl-lag-cap (0.03) of the lag is forgiven; a huge lag stops after one step
+    torch.manual_seed(0); np.random.seed(0)
+    t3 = ppo.Trainer(ppo.parse(["--run", str(tmp_path / "c")] + base))
+    t3._setup_actor()
+    st3 = t3.learn(dict(batch))
+    assert t3.args.kl_lag_cap == 0.03 and st3["kl_lag"] > 0.08
+    assert st3["kl_stop"] and st3["optimizer_steps"] == 1 and st3["kl_stop_at"]["kl"] > 0.03 + 0.05

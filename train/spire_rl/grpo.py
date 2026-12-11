@@ -5,13 +5,16 @@
     python -m spire_rl.grpo --run runs/5090-ppo1 ... --no-fork           # 同样奖励与设置的纯 PPO 对照
 
 整局 PPO 负责学通关，分叉 GRPO 负责比较同一局面的不同选项，两者共用一个网络：
-1. 整局：ppo.Trainer 的采样、两层 GAE、PPO 损失全部不变。奖励只剩通关 1（rewards.py），默认
-   ``--gamma-floor 1``。DEVLOG 87 起奖励含过幕、每层、遗物与战斗掉血，V 是不打折的期望回报（不再只是通关概率）。
+1. 整局：ppo.Trainer 的采样、两层 GAE、PPO 损失全部不变。默认 ``--gamma-floor 1``，V 是不打折的期望回报。
+   奖励见 rewards.py：DEVLOG 85 只有通关 1；DEVLOG 87 加过幕、每层、遗物与战斗掉血；DEVLOG 90 起只奖结果
+   （过幕、通关、每层）加血量势函数，遗物和战斗掉血为 0。
 2. 分叉（fork_rollout.py）：每轮整局采样结束后，用同一份采样网络把本轮挑出的分叉点各复制
-   M × 允许动作数 份，首步各执行一个动作，续玩到本段终点；记阶段结果 C（撑到终点 1、死 0）和
-   长期评分 Y（终点局面的通关概率，DEVLOG 88 起取 outcome 头；第三幕后段 = 是否通关）。
+   M × 允许动作数 份，首步各执行一个动作，续玩到本段终点；记得分 C 和长期评分 Y（终点局面的通关概率，
+   DEVLOG 88 起取 outcome 头；死 0、通关 1）。DEVLOG 90 起 C = 分支按整局奖励的累计得分，到终点时再加终点
+   局面的 V，即"选这个动作后的期望回报"（原来是撑到终点 1、死 0，模型打不到 Boss 时永远同分、没有信号）。
 3. 优势：每个动作 M 次取均值得 s_C、s_Y；各自用旧策略概率 p 加权求均值 b、标准差 σ，A = (s − b) / σ，
-   σ 为 0（同分）时这一路优势为 0。缺分支（超时、异常）的组整组不用，不按死亡算。
+   σ 为 0（同分）时这一路优势为 0。C 的 σ 至少取 ``--fork-min-std``（默认 0.01，一层的分），不把不到
+   一层的差别放大成满幅度的更新（DEVLOG 90）。缺分支（超时、异常）的组整组不用，不按死亡算。
 4. 损失：每个分叉点 L_s = −Σ_a p_a · min(r_a A_a, clip(r_a) A_a)，r_a = π_new(a) / p_a；
    L_g = (1 − α) L_C + α L_Y；总损失 = PPO 损失 + β × Σ_g w_g L_g / Σ_g w_g（每个 minibatch 分到一份分叉点，
    w 按段为 1.0 / 1.5 / 2.0 / 2.5）。
@@ -45,14 +48,17 @@ def parse(argv=None):
     f.add_argument("--fork-slots", type=int, default=16, help="每个采样进程同时推进几个分支")
     f.add_argument("--fork-max-decisions", type=int, default=3000,
                    help="单个分支最多多少个网络决策，超过记为缺失（不按死亡算）")
+    f.add_argument("--fork-min-std", type=float, default=0.01,
+                   help="分叉得分 C 组内标准化时 σ 的下限（默认 0.01 = 一层的奖励），差别小于它时优势按比例缩小")
     f.add_argument("--no-fork", dest="fork", action="store_false", help="关闭分叉：同样奖励和设置下的纯 PPO 对照")
     fork_args, rest = f.parse_known_args(argv)
     if "-h" in rest or "--help" in rest:
         f.print_help()
     if fork_args.fork_alpha is not None and not 0.0 <= fork_args.fork_alpha <= 1.0:
         raise SystemExit(f"--fork-alpha must be in [0, 1], got {fork_args.fork_alpha}")
-    if fork_args.fork_m < 1 or fork_args.fork_roots < 0 or fork_args.fork_slots < 1 or fork_args.fork_beta < 0:
-        raise SystemExit("--fork-m and --fork-slots must be >= 1, --fork-roots and --fork-beta >= 0")
+    if fork_args.fork_m < 1 or fork_args.fork_roots < 0 or fork_args.fork_slots < 1 or fork_args.fork_beta < 0 \
+            or fork_args.fork_min_std < 0:
+        raise SystemExit("--fork-m and --fork-slots must be >= 1, --fork-roots, --fork-beta and --fork-min-std >= 0")
     if not any(x == "--gamma-floor" or x.startswith("--gamma-floor=") for x in rest):
         rest += ["--gamma-floor", "1"]          # 方案：V 不打折（DEVLOG 87 起含过幕、每层、遗物与掉血）
     args = ppo.parse(rest)
@@ -70,14 +76,14 @@ def _pad_rows(rows, width, dtype=np.float32):
     return out
 
 
-def fork_advantage(scores: np.ndarray, p: np.ndarray) -> np.ndarray:
-    """按旧策略概率 p 加权的组内标准化：(s − Σp s) / sqrt(Σp (s − b)²)；同分（σ≈0）时全 0。
-    ``scores``、``p`` 只含本组的允许动作，p 已归一。"""
+def fork_advantage(scores: np.ndarray, p: np.ndarray, min_sd: float = 0.0) -> np.ndarray:
+    """按旧策略概率 p 加权的组内标准化：(s − Σp s) / max(σ, min_sd)，σ = sqrt(Σp (s − b)²)；同分（σ≈0）时全 0。
+    ``scores``、``p`` 只含本组的允许动作，p 已归一。``min_sd``：差别小于它时不放大到单位标准差（DEVLOG 90）。"""
     b = float((p * scores).sum())
     sd = float(np.sqrt((p * (scores - b) ** 2).sum()))
     if sd < 1e-6:
         return np.zeros_like(scores, dtype=np.float32)
-    return ((scores - b) / sd).astype(np.float32)
+    return ((scores - b) / max(sd, min_sd)).astype(np.float32)
 
 
 class GRPOTrainer(ppo.Trainer):
@@ -169,29 +175,31 @@ class GRPOTrainer(ppo.Trainer):
                 results += [(w, x) for x in res]
             decisions += len(active)
         # DEVLOG 88：终点局面的通关概率（本轮采样网络的 outcome 头）作为 Y，回到方案"Y = 通关概率"的本意
-        # （DEVLOG 87 起 V 含过幕、层数等奖励，不再是通关概率）
+        # （DEVLOG 87 起 V 含过幕、层数等奖励，不再是通关概率）。DEVLOG 90：同一局面的 V 加进 C。
         boots = [(k, x["boot"]) for k, (_, x) in enumerate(results) if x["boot"] is not None]
-        y = {}
+        y, v = {}, {}
         if boots:
-            _, _, _, q = self.policy([b for _, b in boots], [np.ones(len(b["cand_type"]), bool) for _, b in boots],
-                                     outcome=True)
+            _, _, vals, q = self.policy([b for _, b in boots], [np.ones(len(b["cand_type"]), bool) for _, b in boots],
+                                        outcome=True)
             y = {k: float(p_win) for (k, _), p_win in zip(boots, q[:, 2])}
+            v = {k: float(val) for (k, _), val in zip(boots, vals)}
         groups = {}
         missing = Counter()
         for k, (w, x) in enumerate(results):
             if x["status"] != "ok":
                 missing[x["reason"].split(":")[0]] += 1
             stage = x["stage"]
-            Y = y.get(k, 1.0 if x["reason"] == "won" else 0.0 if x["C"] == 0 else None)
+            Y = y.get(k, 1.0 if x["reason"] == "won" else 0.0 if x["reached"] == 0 else None)
+            C = None if x["C"] is None else x["C"] + v.get(k, 0.0)
             groups.setdefault((w, x["root"]), {}).setdefault(x["action"], []).append(
-                (x["status"] == "ok", x["C"], Y, stage))
+                (x["status"] == "ok", C, Y, stage, x["reached"]))
         keys = sorted(roots)
         probs = self._probs([roots[k]["obs"] for k in keys], [roots[k]["allowed"] for k in keys]) if keys else []
         fork = {"obs": [], "allowed": [], "p": [], "adv_c": [], "adv_y": [], "w": [], "stage": []}
-        st = {s: {"offered": int(seen[i]), "roots": 0, "valid": 0, "C": [], "Y": [], "same_C": 0, "same_Y": 0}
-              for i, s in enumerate(STAGE_NAMES)}
+        st = {s: {"offered": int(seen[i]), "roots": 0, "valid": 0, "C": [], "Y": [], "reach": [], "same_C": 0,
+                  "same_Y": 0} for i, s in enumerate(STAGE_NAMES)}
         by_screen = {}                      # DEVLOG 88：每种界面的分叉点数、有效组数、同分组数
-        rest = {}                           # 篝火：每个选项（rest:HEAL / rest:SMITH ...）在各分叉点的过段率
+        rest = {}                           # 篝火：每个选项（rest:HEAL / rest:SMITH ...）的平均得分 C 与过段率
         for key, pr in zip(keys, probs):
             r = roots[key]
             stage = r["stage"]
@@ -205,14 +213,17 @@ class GRPOTrainer(ppo.Trainer):
                 continue                    # 有分支缺结果：整组不更新
             c = np.array([np.mean([x[1] for x in g[int(act)]]) for act in acts])
             yy = np.array([np.mean([x[2] for x in g[int(act)]]) for act in acts])
+            reach = np.array([np.mean([x[4] for x in g[int(act)]]) for act in acts])
             pa = pr[acts] / max(1e-12, pr[acts].sum())
-            ac, ay = fork_advantage(c, pa), fork_advantage(yy, pa)
+            ac, ay = fork_advantage(c, pa, a.fork_min_std), fork_advantage(yy, pa)
             s["valid"] += 1; s["C"].append(float((pa * c).sum())); s["Y"].append(float((pa * yy).sum()))
+            s["reach"].append(float((pa * reach).sum()))
             s["same_C"] += int(not ac.any()); s["same_Y"] += int(not ay.any())
             scr["valid"] += 1; scr["same_C"] += int(not ac.any())
             if r.get("screen") == "rest":
-                for act, ci in zip(acts, c):
-                    rest.setdefault(r["labels"][int(act)] if r.get("labels") else str(int(act)), []).append(float(ci))
+                for act, ci, ri in zip(acts, c, reach):
+                    rest.setdefault(r["labels"][int(act)] if r.get("labels") else str(int(act)), []).append(
+                        (float(ci), float(ri)))
             full_c = np.zeros(len(r["allowed"]), np.float32); full_c[acts] = ac
             full_y = np.zeros(len(r["allowed"]), np.float32); full_y[acts] = ay
             full_p = np.zeros(len(r["allowed"]), np.float32); full_p[acts] = pa
@@ -223,8 +234,10 @@ class GRPOTrainer(ppo.Trainer):
         for s in st.values():
             s["C"] = float(np.mean(s["C"])) if s["C"] else None
             s["Y"] = float(np.mean(s["Y"])) if s["Y"] else None
+            s["reach"] = float(np.mean(s["reach"])) if s["reach"] else None
         stats = {"alpha": self.alpha, "beta": a.fork_beta, "m": a.fork_m, "stages": st, "screens": by_screen,
-                 "rest": {k: {"roots": len(v), "C": float(np.mean(v))} for k, v in sorted(rest.items())},
+                 "rest": {k: {"roots": len(x), "C": float(np.mean([c for c, _ in x])),
+                              "reach": float(np.mean([r for _, r in x]))} for k, x in sorted(rest.items())},
                  "branches": len(results), "branch_decisions": decisions, "missing": dict(missing),
                  "valid_groups": len(fork["w"]), "roots": len(keys)}
         return (fork if len(fork["w"]) else None), stats

@@ -9,19 +9,21 @@
   1 第二幕       -> 进入第三幕后的首个局面
   2 第三幕前段   -> 击败第三幕第一个 Boss 后的首个局面（A10 双 Boss）
   3 第三幕后段   -> 模拟器确认整局通关
-分支在本段内死亡记 C = Y = 0；到达终点记 C = 1，Y = 终点局面的通关概率（outcome 头，DEVLOG 88；第 3 段 Y = 1，
-由训练端算）。
+分支的得分 C（DEVLOG 90）：从分叉点（含首步）起按整局同一套奖励（rewards.py）累计，死亡 / 判负 / 通关
+时就是这个累计值；到达终点时训练端再加上终点局面的价值估计 V，即 C 是"选这个动作后的期望回报"。
+另记是否到达终点 ``reached``（DEVLOG 85 原来的 C：到终点 1、死 0，只用于日志）。Y = 终点局面的通关概率
+（outcome 头，DEVLOG 88；死亡 0、通关 1，由训练端算）。
 
 分叉点（``ForkGame``）：整局（非练习战）里屏幕是选牌、事件、先古、地图或篝火（DEVLOG 88），且允许的动作有 2 至 4 个的
 决策；第 3 段另外允许最终 Boss 战第一个这样的决策（方案："两场 Boss 间没有局外选择时"）。每个进程
 每段一个蓄水池，本轮结束时按段均匀挑 ``n_roots`` 个（后面的段不至于因为局面少而永远抽不到）。
 
 复制（``Root``）：模拟器快照（含全部随机数状态）、驱动层（防循环 / 判负计数）做决策之前的状态、精英与
-Boss 胜场、本段、幕。分支恢复后重新观察，网络输入哈希与允许动作必须与原局面逐位相同，否则这个分支
+Boss 胜场、已过幕数、本场战斗进场血量（DEVLOG 90 打分用）、本段、幕。分支恢复后重新观察，网络输入哈希与允许动作必须与原局面逐位相同，否则这个分支
 记为缺失（不是死亡）。同一快照的各分支只有策略采样不同：模拟器随机数从同一状态继续。
 
 分支（``Branch``）：首步强制执行指定动作，之后由训练端用本轮固定的采样网络出动作，强制步自动执行；
-不调用 _new_game，不写练习战题库，不进整局统计。超时（``max_decisions``）、模拟器异常、无合法动作
+每步按整局同一套奖励打分（与 rollout.Game 一致）；不调用 _new_game，不写练习战题库，不进整局统计。超时（``max_decisions``）、模拟器异常、无合法动作
 记为缺失；驱动层判负（stall / cap）与正式对局一样按死亡记。
 """
 from __future__ import annotations
@@ -73,6 +75,8 @@ class Root:
     digest: bytes               # 网络输入哈希：恢复后核对用
     screen: str = ""            # DEVLOG 88：分叉点所在界面（日志按界面统计）
     labels: tuple = ()          # DEVLOG 88：每个候选的简短名字（如 rest:HEAL / rest:SMITH），只用于日志
+    acts: int = 0               # DEVLOG 90：已打赢的第一、二幕 Boss 数（分支打分的 act 项）
+    fight_hp: int = 0           # DEVLOG 90：分叉点在战斗中时，这场战斗的进场血量（combat_hp 项）
 
 
 class RootSampler:
@@ -148,28 +152,39 @@ class ForkGame(Game):
         stage = stage_of(int(rc.act), self.bosses)
         if state.facts["combat"] is not None:
             self._final_boss_fight = (state.facts["run"]["floor"], state.facts["run"]["combatsFought"])
-        elites, bosses, act = self.elites, self.bosses, int(rc.act)
+        elites, bosses, act, acts, fight_hp = self.elites, self.bosses, int(rc.act), self.acts, self.fight_hp
         screen = "boss_fight" if state.facts["combat"] is not None else state.facts["screen"]
         self.sampler.offer(stage, lambda: Root(zlib.compress(rc.snapshot(), 1), pre, elites, bosses, stage, act,
                                                pack(d.obs), d.allowed.copy(), decision_hash(d.obs),
-                                               screen, tuple(action_label(x) for x in state.actions)))
+                                               screen, tuple(action_label(x) for x in state.actions),
+                                               acts, fight_hp))
 
 
 class Branch:
     """从一个分叉点出发的一条续玩：首步强制执行 ``action``，之后每个需要网络的局面交给训练端。"""
 
-    def __init__(self, root: Root, root_id: int, action: int, max_decisions: int):
+    def __init__(self, root: Root, root_id: int, action: int, max_decisions: int, reward_weights=None):
+        from .rewards import Reward
         self.root, self.root_id, self.action = root, root_id, action
         self.max_decisions = max_decisions
         self.decisions = 0
         self.rc = self.driver = self._state = None
-        self.elites, self.bosses = root.elites, root.bosses
+        self.elites, self.bosses, self.acts, self.fight_hp = root.elites, root.bosses, root.acts, root.fight_hp
+        self.reward = Reward(reward_weights)
+        self.prog = None
+        self.ret = 0.0
 
     # ---- 结果
-    def _result(self, status, reason, c=None, boot=None):
+    def _result(self, status, reason, reached=None, boot=None):
+        """C：本分支累计奖励（到终点时训练端再加 V(boot)）；缺失的分支 C 为 None。"""
         return {"root": self.root_id, "action": self.action, "stage": self.root.stage, "status": status,
-                "reason": reason, "C": c, "boot": boot, "won": bool(self.rc is not None and self.rc.won),
-                "decisions": self.decisions}
+                "reason": reason, "C": self.ret if status == "ok" else None, "reached": reached, "boot": boot,
+                "won": bool(self.rc is not None and self.rc.won), "decisions": self.decisions}
+
+    def _score(self, new):
+        r, _ = self.reward(self.prog, new)
+        self.prog = new
+        self.ret += r
 
     def start(self):
         """恢复快照、核对、执行首步；返回 ("decide", obs, allowed) 或 ("done", result)。"""
@@ -181,6 +196,7 @@ class Branch:
             if not rc.restore(zlib.decompress(self.root.snapshot)):
                 return "done", self._result("missing", "restore_failed")
             self.rc = rc
+            self.prog = self._progress()
             self.driver = Driver(**copy.deepcopy(self.root.driver))
             state = p.from_simulator(rc)
             d = self.driver.decide(state)
@@ -200,21 +216,30 @@ class Branch:
             return "done", self._result("missing", "error: " + _short(exc))
         return self._next()
 
+    def _progress(self):
+        from . import rewards
+        return rewards.progress(self.rc, self.elites, self.bosses, self.acts, self.fight_hp)
+
     def _advance(self, state, index):
-        """执行一个候选并记 Boss / 精英胜场（与 rollout.Game._advance 的计数一致，不打分、不写题库）。"""
+        """执行一个候选、记 Boss / 精英 / 过幕并按整局奖励打分（与 rollout.Game._advance 一致，不写题库）。"""
         from .sim import sim
         from . import public_obs as p
         rc = self.rc
         in_combat = rc.screen == sim.RunScreen.COMBAT
         elite, boss = in_combat and rc.combat_is_elite, in_combat and rc.combat_is_boss
+        act0 = int(rc.act)
         self.driver.chose(index)
         handle = p.candidate_handle(state, index)
         ok = rc.step_combat(*handle) if state.facts["combat"] is not None else rc.step(*handle)
         if not ok:
             raise RuntimeError(f"simulator rejected candidate {state.actions[index].key}")
+        if not in_combat and rc.screen == sim.RunScreen.COMBAT:
+            self.fight_hp = int(rc.hp)
         if in_combat and rc.screen != sim.RunScreen.COMBAT and rc.hp > 0:
             self.elites += bool(elite)
             self.bosses += bool(boss)
+            self.acts += bool(boss and act0 < 2)
+        self._score(self._progress())
 
     def _boundary(self) -> bool:
         st = self.root.stage
@@ -231,18 +256,19 @@ class Branch:
                 rc = self.rc
                 if rc.is_terminal:
                     if rc.won:              # 只可能在第 3 段（前面各段先到终点）
-                        return "done", self._result("ok", "won", c=1)
-                    return "done", self._result("ok", "died", c=0)
+                        return "done", self._result("ok", "won", reached=1)
+                    return "done", self._result("ok", "died", reached=0)
                 state = p.from_simulator(rc)
-                if self._boundary():        # 终点局面：训练端在这里取 V 作为 Y
-                    return "done", self._result("ok", "boundary", c=1, boot=pack(p.encode(state)))
+                if self._boundary():        # 终点局面：训练端在这里取 V（加进 C）和通关概率（Y）
+                    return "done", self._result("ok", "boundary", reached=1, boot=pack(p.encode(state)))
                 if not state.actions:
                     return "done", self._result("missing", "no_actions")
                 if self.decisions >= self.max_decisions:
                     return "done", self._result("missing", "timeout")
                 d = self.driver.decide(state)
-                if d.verdict:               # stall / cap：与正式对局一样按死亡
-                    return "done", self._result("ok", d.verdict, c=0)
+                if d.verdict:               # stall / cap：与正式对局一样按死亡（剩下的血量势函数归 0）
+                    self._score(dataclasses.replace(self.prog, over=True, won=False))
+                    return "done", self._result("ok", d.verdict, reached=0)
                 if d.forced is not None:
                     self._advance(state, d.forced)
                     continue
@@ -260,8 +286,9 @@ def _short(exc) -> str:
 class ForkPhase:
     """一个进程里的一轮分叉：``slots`` 个并行位置轮流从任务队列取分支，直到队列空、全部分支结束。"""
 
-    def __init__(self, roots: list[Root], m: int, slots: int, max_decisions: int):
+    def __init__(self, roots: list[Root], m: int, slots: int, max_decisions: int, reward_weights=None):
         self.roots = roots
+        self.reward_weights = reward_weights
         self.jobs = deque((rid, int(a), k) for rid, r in enumerate(roots)
                           for a in np.flatnonzero(r.allowed) for k in range(m))
         self.slots: list[Branch | None] = [None] * slots
@@ -276,7 +303,7 @@ class ForkPhase:
         """位置 i 空着时一直取任务，直到拿到一个需要网络决策的分支或队列空。"""
         while self.slots[i] is None and self.jobs:
             rid, a, _ = self.jobs.popleft()
-            b = Branch(self.roots[rid], rid, a, self.max_decisions)
+            b = Branch(self.roots[rid], rid, a, self.max_decisions, self.reward_weights)
             out = b.start()
             if out[0] == "done":
                 self.results.append(out[1])
@@ -332,7 +359,7 @@ def fork_worker_main(conn, seeds, ascension, reward_weights, practice=0.0, hidde
         elif msg[0] == "fork_begin":
             n_roots, m, n_slots, max_decisions = msg[1:]
             seen = list(sampler.seen)        # 本轮各段见过的合格分叉点数（take 会清空）
-            phase = ForkPhase(sampler.take(n_roots), m, n_slots, max_decisions)
+            phase = ForkPhase(sampler.take(n_roots), m, n_slots, max_decisions, reward_weights)
             conn.send((phase.root_info(), seen) + phase.begin())
         elif msg[0] == "fork_act":
             conn.send(phase.act(msg[1]))
